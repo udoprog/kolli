@@ -88,10 +88,9 @@ where
             .context(invalid("missing summary information"))?;
         let summary = Summary::decode(&summary).context(Message::ReadingSummary)?;
 
-        // Such as `x64;1033`. Windows takes a missing platform as Intel.
-        let template = summary
-            .template
-            .context(invalid("missing template in the summary information"))?;
+        // Such as `x64;1033`. Windows takes a missing platform as Intel, and
+        // some packages have no template at all.
+        let template = summary.template.unwrap_or_default();
         let architecture = match template.split(';').next() {
             None | Some("") => "Intel".to_owned(),
             Some(platform) => platform.to_owned(),
@@ -937,6 +936,24 @@ mod tests {
         assert_eq!(reader.architecture(), "Intel");
         assert_eq!(reader.description(), None);
         assert_eq!(reader.upgrade_code(), None);
+    }
+
+    #[test]
+    fn missing_template() {
+        let mut package = built();
+        // The entry of the template in the directory of the summary, which
+        // becomes one of an unknown property.
+        let format = b"\xe0\x85\x9f\xf2\xf9\x4f\x68\x10\xab\x91\x08\x00\x2b\x27\xb3\xd9";
+        let start = package.windows(16).position(|w| w == format).unwrap() + 20;
+        let entry = package[start..]
+            .chunks(8)
+            .position(|entry| entry[..4] == [7, 0, 0, 0])
+            .unwrap();
+        package[start + entry * 8] = 100;
+
+        let reader = Reader::new(Cursor::new(&package)).unwrap();
+        assert_eq!(reader.name(), "hello-tool");
+        assert_eq!(reader.architecture(), "Intel");
     }
 
     #[test]
