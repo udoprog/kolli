@@ -1,13 +1,13 @@
 use std::collections::HashMap;
-use std::io::{Read, Seek};
-use std::marker::PhantomData;
+use std::io::{self, Read, Seek};
 
 use crate::Error;
 use crate::error::{Context, Message};
 
-use super::cfb::CompoundFile;
+use super::cab::Cabinet;
+use super::cfb::{CompoundFile, ReadError};
 use super::invalid;
-use super::streamname::SUMMARY_INFO_STREAM_NAME;
+use super::streamname::{self, SUMMARY_INFO_STREAM_NAME};
 use super::stringpool::{StringRef, Strings};
 use super::summary::Summary;
 use super::table::{ColumnIndex, Database, Rows};
@@ -17,16 +17,21 @@ const MAX_METADATA_SIZE: u64 = 64 * 1024 * 1024;
 /// Windows paths have at most 32767 UTF-16 units, each up to 3 bytes of UTF-8.
 const MAX_PATH_SIZE: usize = 32767 * 3;
 const MAX_DIRECTORY_DEPTH: usize = 256;
+/// The `msidbFileAttributesNoncompressed` bit, for a file outside of cabinets.
+const ATTRIBUTE_NONCOMPRESSED: u16 = 0x2000;
 
 /// Reader of a Windows Installer (`.msi`) package.
 ///
 /// Text is read in the UTF-8, Windows-1252 and ASCII code pages. With any other
 /// code page, text that is not ASCII is an error.
 ///
+/// The contents of files can be read from cabinets inside of the package which
+/// are uncompressed or use MSZIP. Other files are only listed.
+///
 /// # Examples
 ///
 /// ```
-/// use std::io::Cursor;
+/// use std::io::{Cursor, Read};
 ///
 /// use kolli::msi::{Architecture, Builder, Reader};
 ///
@@ -44,11 +49,15 @@ const MAX_DIRECTORY_DEPTH: usize = 256;
 ///
 /// let mut files = reader.files()?;
 ///
-/// while let Some(file) = files.next_file()? {
+/// while let Some(mut file) = files.next_file()? {
 ///     assert_eq!(file.path(), "hello/bin/hello.exe");
 ///     assert_eq!(file.size(), 2);
+///
+///     let mut contents = Vec::new();
+///     file.read_to_end(&mut contents)?;
+///     assert_eq!(contents, b"MZ");
 /// }
-/// # Ok::<_, kolli::Error>(())
+/// # Ok::<_, Box<dyn std::error::Error>>(())
 /// ```
 pub struct Reader<R> {
     file: CompoundFile<R>,
@@ -143,6 +152,7 @@ where
             reader: self,
             list,
             index: 0,
+            cabinet: None,
         })
     }
 }
@@ -197,6 +207,7 @@ struct Directory {
 
 struct FileList {
     rows: Rows,
+    key: ColumnIndex,
     component: ColumnIndex,
     name: ColumnIndex,
     size: ColumnIndex,
@@ -292,6 +303,7 @@ impl FileList {
         media.sort_by_key(|(last, _)| *last);
 
         Ok(Some(Self {
+            key: rows.column("File")?,
             component: rows.column("Component_")?,
             name: rows.column("FileName")?,
             size: rows.column("FileSize")?,
@@ -380,10 +392,20 @@ pub struct Files<'a, R> {
     reader: &'a mut Reader<R>,
     list: Option<FileList>,
     index: usize,
+    /// The cabinet last read from.
+    cabinet: Option<OpenCabinet>,
+}
+
+struct OpenCabinet {
+    /// As listed for the file.
+    name: String,
+    cabinet: Cabinet,
 }
 
 impl<R> Files<'_, R> {
     /// The next file, or `None` after the last one.
+    ///
+    /// The contents of the current file do not have to be read first.
     pub fn next_file(&mut self) -> Result<Option<File<'_, R>>, Error> {
         let Some(list) = &self.list else {
             return Ok(None);
@@ -395,7 +417,8 @@ impl<R> Files<'_, R> {
 
         self.index = self.index.saturating_add(1);
 
-        let strings = &self.reader.database.strings;
+        let Reader { file, database, .. } = &mut *self.reader;
+        let strings = &database.strings;
         let size = list
             .rows
             .int(row, list.size)?
@@ -415,12 +438,26 @@ impl<R> Files<'_, R> {
                 Some(cabinet) => Some(strings.get(cabinet)?),
                 None => None,
             },
-            _reader: PhantomData,
+            key: match list.rows.string(row, list.key)? {
+                Some(key) => strings.bytes(key)?,
+                None => &[],
+            },
+            position: 0,
+            input: file,
+            open: &mut self.cabinet,
         }))
     }
 }
 
-/// A file in a package.
+/// A file in a package, whose contents are read through [`Read`].
+///
+/// Files which are not in a cabinet inside of the package, are split between
+/// several cabinets or use LZX or Quantum compression cannot be read, which
+/// fails with an [`io::Error`] of the kind
+/// [`Unsupported`][io::ErrorKind::Unsupported]. For a malformed package it is
+/// [`InvalidData`][io::ErrorKind::InvalidData] or
+/// [`UnexpectedEof`][io::ErrorKind::UnexpectedEof]. All of these wrap an
+/// [`Error`].
 pub struct File<'a, R> {
     path: String,
     size: u64,
@@ -428,7 +465,11 @@ pub struct File<'a, R> {
     attributes: u16,
     sequence: i32,
     cabinet: Option<String>,
-    _reader: PhantomData<&'a mut Reader<R>>,
+    /// The name of the file in its cabinet.
+    key: &'a [u8],
+    position: u64,
+    input: &'a mut CompoundFile<R>,
+    open: &'a mut Option<OpenCabinet>,
 }
 
 impl<R> File<'_, R> {
@@ -471,13 +512,82 @@ impl<R> File<'_, R> {
     }
 }
 
+impl<R> File<'_, R>
+where
+    R: Read + Seek,
+{
+    fn read_contents(&mut self, buf: &mut [u8]) -> Result<usize, ReadError> {
+        let name = self
+            .cabinet
+            .as_deref()
+            .filter(|_| self.attributes & ATTRIBUTE_NONCOMPRESSED == 0)
+            .ok_or_else(|| ReadError::unsupported(Message::OutsideCabinet))?;
+
+        let open = match self.open.take() {
+            Some(open) if open.name == name => open,
+            _ => {
+                let Some(stream) = name.strip_prefix('#') else {
+                    let name = name.to_owned();
+                    return Err(ReadError::unsupported(Message::ExternalCabinet { name }));
+                };
+
+                let stream = self
+                    .input
+                    .stream(&streamname::encode(stream, false))?
+                    .with_context(|| Message::MissingCabinet {
+                        name: name.to_owned(),
+                    })?;
+
+                OpenCabinet {
+                    name: name.to_owned(),
+                    cabinet: Cabinet::new(self.input, stream)?,
+                }
+            }
+        };
+
+        let cabinet = &mut self.open.insert(open).cabinet;
+        let entry = cabinet
+            .entry(self.key)
+            .context(invalid("file is missing from its cabinet"))?;
+
+        if entry.size() != self.size {
+            return Err(invalid("file has another size in its cabinet").into());
+        }
+
+        let n = cabinet.read_at(self.input, entry, self.position, buf)?;
+        self.position = self.position.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+impl<R> Read for File<'_, R>
+where
+    R: Read + Seek,
+{
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
+        match self.read_contents(buf) {
+            Ok(n) => Ok(n),
+            Err(ReadError::Input(error)) => Err(error),
+            Err(ReadError::Package(kind, error)) => Err(error)
+                .with_context(|| Message::ReadingFile {
+                    path: self.path.clone().into(),
+                })
+                .map_err(|error| error.into_io(kind)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
 
     use super::*;
+    use crate::msi::cab::{self, CabFile};
     use crate::msi::cfb::{self, INSTALLER_CLSID, Stream};
-    use crate::msi::streamname;
     use crate::msi::stringpool::StringPool;
     use crate::msi::summary::SummaryInfo;
     use crate::msi::table::{Column, Table, Value};
@@ -487,6 +597,9 @@ mod tests {
     const NATIVE: &[u8] = include_bytes!("../../tests/data/msi/native.msi");
 
     type Entry = (String, u64, Option<String>, u16, i32, Option<String>);
+
+    /// The path of a file, with its contents or why they could not be read.
+    type Contents = (String, io::Result<Vec<u8>>);
 
     fn list(package: &[u8]) -> Result<Vec<Entry>, Error> {
         let mut reader = Reader::new(Cursor::new(package))?;
@@ -507,17 +620,42 @@ mod tests {
         Ok(out)
     }
 
+    fn contents(package: &[u8]) -> Result<Vec<Contents>, Error> {
+        let mut reader = Reader::new(Cursor::new(package))?;
+        let mut files = reader.files()?;
+        let mut out = Vec::new();
+
+        while let Some(mut file) = files.next_file()? {
+            let mut data = Vec::new();
+            let result = file.read_to_end(&mut data).map(|_| data);
+            out.push((file.path().to_owned(), result));
+        }
+
+        Ok(out)
+    }
+
     fn paths(package: &[u8]) -> Result<Vec<String>, Error> {
         Ok(list(package)?.into_iter().map(|entry| entry.0).collect())
     }
 
-    /// Write a package with the given directories, as `(id, parent, name)`,
-    /// files, as `(directory, name, sequence)`, and media.
     fn package(
         directories: &[(&str, Option<&str>, &str)],
         files: &[(&str, &str, i32)],
         media: &[(i32, Option<&str>)],
         strings: usize,
+    ) -> Vec<u8> {
+        package_with_cabinets(directories, files, media, strings, Vec::new())
+    }
+
+    /// Write a package with the given directories, as `(id, parent, name)`,
+    /// files, as `(directory, name, sequence)`, media, and cabinets, as
+    /// `(name, data)`. The key of file `n` is `Fn` and its size is `n`.
+    fn package_with_cabinets(
+        directories: &[(&str, Option<&str>, &str)],
+        files: &[(&str, &str, i32)],
+        media: &[(i32, Option<&str>)],
+        strings: usize,
+        cabinets: Vec<(&str, Vec<u8>)>,
     ) -> Vec<u8> {
         let opt = |value: Option<&str>| value.map_or(Value::Null, Value::from);
 
@@ -639,6 +777,10 @@ mod tests {
             name: SUMMARY_INFO_STREAM_NAME.to_owned(),
             data: SummaryInfo::new("", "", "", "", "").encode(),
         });
+        streams.extend(cabinets.into_iter().map(|(name, data)| Stream {
+            name: streamname::encode(name, false),
+            data,
+        }));
 
         let mut out = Vec::new();
         cfb::write_cfb(&mut out, INSTALLER_CLSID, streams).unwrap();
@@ -818,33 +960,209 @@ mod tests {
     }
 
     #[test]
-    fn truncated_packages() {
-        let package = built();
-        let expected = paths(&package).unwrap();
-
-        for len in 0..package.len() {
-            // Only the last sectors may be left out without being noticed.
-            if let Ok(paths) = paths(&package[..len]) {
-                assert_eq!(paths, expected, "{len}");
-            }
-        }
-
-        assert!(paths(&package[..package.len() / 2]).is_err());
+    fn contents_round_trip() {
+        let contents = contents(&built()).unwrap();
+        let contents = contents.into_iter().map(|(_, result)| result.unwrap());
+        assert_eq!(
+            contents.collect::<Vec<_>>(),
+            [vec![b'X'; 5000], b"enabled = true\n".to_vec(), Vec::new()]
+        );
     }
 
     #[test]
-    fn changed_bytes() {
-        let mut package = built();
+    fn contents_of_a_native_package() {
+        let contents = contents(NATIVE).unwrap();
+        let contents = contents.into_iter().map(|(_, result)| result.unwrap());
+        assert_eq!(
+            contents.collect::<Vec<_>>(),
+            [
+                include_bytes!("../../tests/data/msi/readme.txt").to_vec(),
+                include_bytes!("../../tests/data/msi/numbers.txt").to_vec(),
+                include_bytes!("../../tests/data/msi/cafe.txt").to_vec(),
+                include_bytes!("../../tests/data/msi/hello.toml").to_vec(),
+            ]
+        );
+    }
 
-        for index in 0..package.len() {
+    #[test]
+    fn contents_may_be_skipped() {
+        let mut reader = Reader::new(Cursor::new(NATIVE)).unwrap();
+        let numbers = include_bytes!("../../tests/data/msi/numbers.txt");
+
+        for _ in 0..2 {
+            let mut files = reader.files().unwrap();
+            files.next_file().unwrap().unwrap();
+
+            let mut file = files.next_file().unwrap().unwrap();
+            let mut part = [0; 100];
+            file.read_exact(&mut part).unwrap();
+            assert_eq!(part, numbers[..100]);
+
+            files.next_file().unwrap().unwrap();
+            let mut file = files.next_file().unwrap().unwrap();
+            let mut contents = String::new();
+            file.read_to_string(&mut contents).unwrap();
+            assert_eq!(
+                contents,
+                include_str!("../../tests/data/msi/hello.toml"),
+                "after skipping part of a file"
+            );
+        }
+    }
+
+    #[test]
+    fn uncompressed_attribute() {
+        let mut reader = Reader::new(Cursor::new(NATIVE)).unwrap();
+        let mut files = reader.files().unwrap();
+        let mut file = files.next_file().unwrap().unwrap();
+        file.attributes |= ATTRIBUTE_NONCOMPRESSED;
+        let error = file.read(&mut [0; 1]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn several_cabinets() {
+        let file = |name, data| CabFile { name, data };
+        let first = cab::build(&[file("F2", b"22"), file("F1", b"1")]).unwrap();
+        let second = cab::build(&[file("F3", b"333"), file("F5", b"5")]).unwrap();
+
+        let package = package_with_cabinets(
+            &[("TARGETDIR", None, "SourceDir")],
+            &[
+                ("TARGETDIR", "outside", 9),
+                ("TARGETDIR", "1", 2),
+                ("TARGETDIR", "2", 1),
+                ("TARGETDIR", "3", 3),
+                ("TARGETDIR", "absent", 4),
+                ("TARGETDIR", "resized", 5),
+                ("TARGETDIR", "external", 6),
+                ("TARGETDIR", "missing", 7),
+            ],
+            &[
+                (2, Some("#first.cab")),
+                (5, Some("#second.cab")),
+                (6, Some("third.cab")),
+                (7, Some("#fourth.cab")),
+                (9, None),
+            ],
+            0,
+            vec![("first.cab", first), ("second.cab", second)],
+        );
+
+        let contents = contents(&package).unwrap();
+        let contents = contents
+            .into_iter()
+            .map(|(path, result)| {
+                let result = result.map_err(|error| {
+                    let kind = error.kind();
+                    let error = error.downcast::<Error>().unwrap();
+                    assert_eq!(error.to_string(), format!("reading file `{path}`"));
+                    let source = std::error::Error::source(&error).unwrap();
+                    (kind, source.to_string())
+                });
+                (path, result)
+            })
+            .collect::<Vec<_>>();
+
+        let ok = |path: &str, contents: &[u8]| (path.to_owned(), Ok(contents.to_vec()));
+        let error =
+            |path: &str, kind, message: &str| (path.to_owned(), Err((kind, message.to_owned())));
+        assert_eq!(
+            contents,
+            [
+                ok("2", b"22"),
+                ok("1", b"1"),
+                ok("3", b"333"),
+                error(
+                    "absent",
+                    io::ErrorKind::InvalidData,
+                    "invalid package: file is missing from its cabinet"
+                ),
+                error(
+                    "resized",
+                    io::ErrorKind::InvalidData,
+                    "invalid package: file has another size in its cabinet"
+                ),
+                error(
+                    "external",
+                    io::ErrorKind::Unsupported,
+                    "cabinet `third.cab` is outside of the package, which is not supported"
+                ),
+                error(
+                    "missing",
+                    io::ErrorKind::InvalidData,
+                    "missing cabinet `#fourth.cab`"
+                ),
+                error(
+                    "outside",
+                    io::ErrorKind::Unsupported,
+                    "files stored outside of a cabinet are not supported"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn truncated_packages() {
+        for package in [&built()[..], NATIVE] {
+            let expected = contents(package).unwrap();
+            let mut failed = 0;
+
+            for len in 0..package.len() {
+                // Only the last sectors may be left out without being noticed.
+                let Ok(contents) = contents(&package[..len]) else {
+                    failed += 1;
+                    continue;
+                };
+
+                assert_eq!(contents.len(), expected.len(), "{len}");
+
+                for ((path, result), (expected_path, expected)) in contents.iter().zip(&expected) {
+                    assert_eq!(path, expected_path, "{len}");
+
+                    match result {
+                        Ok(data) => assert!(data == expected.as_ref().unwrap(), "{len}"),
+                        Err(error) => assert!(error.get_ref().unwrap().is::<Error>()),
+                    }
+                }
+            }
+
+            assert!(failed > package.len() / 2);
+        }
+    }
+
+    fn change_bytes(package: &[u8], indexes: impl Iterator<Item = usize>, values: &[fn(u8) -> u8]) {
+        let mut package = package.to_vec();
+
+        for index in indexes {
             let byte = package[index];
 
-            for value in [0, 0xff, byte ^ 1, byte ^ 0x80] {
-                package[index] = value;
-                let _ = paths(&package);
+            for value in values {
+                package[index] = value(byte);
+
+                for (_, result) in contents(&package).unwrap_or_default() {
+                    if let Err(error) = result {
+                        assert!(error.get_ref().unwrap().is::<Error>());
+                    }
+                }
             }
 
             package[index] = byte;
         }
+    }
+
+    #[test]
+    fn changed_bytes() {
+        let values: [fn(u8) -> u8; 4] = [|_| 0, |_| 0xff, |byte| byte ^ 1, |byte| byte ^ 0x80];
+        let built = built();
+        change_bytes(&built, 0..built.len(), &values);
+
+        // This takes longer to read, so only try one value for each byte.
+        std::thread::scope(|scope| {
+            for (start, value) in values.iter().enumerate() {
+                let indexes = (start..NATIVE.len()).step_by(values.len());
+                scope.spawn(move || change_bytes(NATIVE, indexes, std::slice::from_ref(value)));
+            }
+        });
     }
 }

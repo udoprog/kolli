@@ -1,7 +1,16 @@
-//! Minimal Microsoft Cabinet (MS-CAB) archive writer (`COMP_TYPE_NONE`).
+//! Minimal Microsoft Cabinet (MS-CAB) archive writer (`COMP_TYPE_NONE`), and a
+//! reader of uncompressed and MSZIP cabinets.
+
+use std::collections::HashMap;
+use std::io::{Read, Seek};
+
+use flate2::{Decompress, FlushDecompress, Status};
 
 use crate::Error;
 use crate::error::{Context, Message};
+
+use super::cfb::{CompoundFile, OpenStream, ReadError, u16_at, u32_at};
+use super::invalid;
 
 const CFHEADER_SIZE: usize = 36;
 const CFFOLDER_SIZE: usize = 8;
@@ -98,4 +107,909 @@ pub(crate) fn cab_checksum(data: &[u8], mut seed: u32) -> u32 {
         tail = (tail << 8) | u32::from(b);
     }
     seed ^ tail
+}
+
+const FLAG_PREVIOUS: u16 = 1;
+const FLAG_NEXT: u16 = 2;
+const FLAG_RESERVE: u16 = 4;
+
+/// Folder indexes from here on are for files continued from the previous or in
+/// the next cabinet.
+const FOLDER_CONTINUED: u16 = 0xFFFD;
+
+const COMPRESSION_MASK: u16 = 0xF;
+
+/// Upper limit of the strings in the headers, without the NUL.
+const MAX_STRING_SIZE: usize = 255;
+/// How far back MSZIP data may refer, across blocks.
+const WINDOW_SIZE: usize = 32 * 1024;
+
+#[derive(Clone, Copy)]
+struct Folder {
+    /// The offset of the first data block.
+    offset: u32,
+    blocks: u16,
+    compression: u16,
+}
+
+/// Where the contents of a file are.
+#[derive(Clone, Copy)]
+pub(crate) struct Entry {
+    folder: u16,
+    offset: u32,
+    size: u32,
+}
+
+impl Entry {
+    pub(crate) fn size(&self) -> u64 {
+        u64::from(self.size)
+    }
+}
+
+/// Reader of a cabinet in a stream of a compound file.
+pub(crate) struct Cabinet {
+    stream: OpenStream,
+    folders: Vec<Folder>,
+    entries: HashMap<Vec<u8>, Entry>,
+    /// The size of the reserved area in each data block.
+    block_reserve: usize,
+    /// The folder last read from.
+    current: Option<FolderReader>,
+}
+
+impl Cabinet {
+    pub(crate) fn new<R>(file: &mut CompoundFile<R>, stream: OpenStream) -> Result<Self, ReadError>
+    where
+        R: Read + Seek,
+    {
+        let mut headers = Headers {
+            file,
+            stream: &stream,
+            position: 0,
+            buffer: Vec::new(),
+            consumed: 0,
+        };
+
+        let header = headers.array::<CFHEADER_SIZE>()?;
+
+        if !header.starts_with(b"MSCF") {
+            return Err(invalid("not a cabinet").into());
+        }
+
+        let files_offset = u32_at(&header, 16)?;
+        let folder_count = u16_at(&header, 26)?;
+        let file_count = u16_at(&header, 28)?;
+        let flags = u16_at(&header, 30)?;
+
+        let mut folder_reserve = 0;
+        let mut block_reserve = 0;
+
+        if flags & FLAG_RESERVE != 0 {
+            let [low, high, folder, block] = headers.array()?;
+            headers.take(usize::from(u16::from_le_bytes([low, high])))?;
+            folder_reserve = usize::from(folder);
+            block_reserve = usize::from(block);
+        }
+
+        for flag in [FLAG_PREVIOUS, FLAG_NEXT] {
+            if flags & flag != 0 {
+                // The names of the cabinet and of its disk.
+                headers.string()?;
+                headers.string()?;
+            }
+        }
+
+        let mut folders = Vec::new();
+
+        for _ in 0..folder_count {
+            let folder = headers.array::<CFFOLDER_SIZE>()?;
+            headers.take(folder_reserve)?;
+            folders.push(Folder {
+                offset: u32_at(&folder, 0)?,
+                blocks: u16_at(&folder, 4)?,
+                compression: u16_at(&folder, 6)?,
+            });
+        }
+
+        headers.seek(u64::from(files_offset));
+        let mut entries = HashMap::new();
+
+        for _ in 0..file_count {
+            let entry = headers.array::<16>()?;
+            let name = headers.string()?;
+            entries.entry(name).or_insert(Entry {
+                size: u32_at(&entry, 0)?,
+                offset: u32_at(&entry, 4)?,
+                folder: u16_at(&entry, 8)?,
+            });
+        }
+
+        Ok(Self {
+            stream,
+            folders,
+            entries,
+            block_reserve,
+            current: None,
+        })
+    }
+
+    pub(crate) fn entry(&self, name: &[u8]) -> Option<Entry> {
+        self.entries.get(name).copied()
+    }
+
+    /// Read some of a file, or nothing at the end of it.
+    ///
+    /// Going backwards in a folder, or to another one, starts over from the
+    /// first block of the folder.
+    pub(crate) fn read_at<R>(
+        &mut self,
+        file: &mut CompoundFile<R>,
+        entry: Entry,
+        position: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, ReadError>
+    where
+        R: Read + Seek,
+    {
+        let remaining = entry.size().saturating_sub(position);
+        let want = usize::try_from(remaining).map_or(buf.len(), |n| n.min(buf.len()));
+
+        if want == 0 {
+            return Ok(0);
+        }
+
+        if entry.folder >= FOLDER_CONTINUED {
+            return Err(ReadError::unsupported(Message::SplitCabinet));
+        }
+
+        let position = u64::from(entry.offset).saturating_add(position);
+
+        let reader = match self.current.take() {
+            Some(reader) if reader.index == entry.folder && reader.start <= position => reader,
+            _ => {
+                let folder = self
+                    .folders
+                    .get(usize::from(entry.folder))
+                    .context(invalid("file in an unknown cabinet folder"))?;
+                FolderReader::new(entry.folder, *folder)?
+            }
+        };
+
+        let reader = self.current.insert(reader);
+
+        loop {
+            let mut available = usize::try_from(position.saturating_sub(reader.start))
+                .ok()
+                .and_then(|offset| reader.block.get(offset..))
+                .unwrap_or_default();
+
+            if !available.is_empty() {
+                let buf = buf.get_mut(..want).unwrap_or_default();
+                return available.read(buf).map_err(ReadError::Input);
+            }
+
+            reader.next_block(file, &self.stream, self.block_reserve, position)?;
+        }
+    }
+}
+
+/// Reads the headers of a cabinet in order.
+struct Headers<'a, R> {
+    file: &'a mut CompoundFile<R>,
+    stream: &'a OpenStream,
+    /// The position in the stream after `buffer`.
+    position: u64,
+    buffer: Vec<u8>,
+    consumed: usize,
+}
+
+impl<R> Headers<'_, R>
+where
+    R: Read + Seek,
+{
+    fn seek(&mut self, position: u64) {
+        self.position = position;
+        self.buffer.clear();
+        self.consumed = 0;
+    }
+
+    /// Read more into the buffer, which fails at the end of the stream.
+    fn fill(&mut self) -> Result<(), ReadError> {
+        self.buffer.drain(..self.consumed.min(self.buffer.len()));
+        self.consumed = 0;
+
+        let mut part = [0; 4096];
+        let n = self.file.read_at(self.stream, self.position, &mut part)?;
+
+        if n == 0 {
+            return Err(ReadError::truncated());
+        }
+
+        self.buffer
+            .extend_from_slice(part.get(..n).unwrap_or_default());
+        self.position = self.position.saturating_add(n as u64);
+        Ok(())
+    }
+
+    fn take(&mut self, len: usize) -> Result<&[u8], ReadError> {
+        while self.buffer.len().saturating_sub(self.consumed) < len {
+            self.fill()?;
+        }
+
+        let start = self.consumed;
+        self.consumed = start.saturating_add(len);
+        Ok(self.buffer.get(start..self.consumed).unwrap_or_default())
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], ReadError> {
+        self.take(N)?
+            .first_chunk()
+            .copied()
+            .ok_or_else(ReadError::truncated)
+    }
+
+    fn string(&mut self) -> Result<Vec<u8>, ReadError> {
+        let mut out = Vec::new();
+
+        loop {
+            match self.array()? {
+                [0] => return Ok(out),
+                [_] if out.len() >= MAX_STRING_SIZE => {
+                    return Err(invalid("string in a cabinet is too long").into());
+                }
+                [byte] => out.push(byte),
+            }
+        }
+    }
+}
+
+/// Reads the blocks of a folder in order.
+///
+/// This only changes once a block has been read, so that a failed read can be
+/// tried again.
+struct FolderReader {
+    index: u16,
+    /// The offset in the cabinet of the next block.
+    next: u64,
+    /// The number of blocks left.
+    blocks: u16,
+    /// The offset in the folder of `block`.
+    start: u64,
+    block: Vec<u8>,
+    inflate: Option<Inflate>,
+}
+
+impl FolderReader {
+    fn new(index: u16, folder: Folder) -> Result<Self, ReadError> {
+        let name = match folder.compression & COMPRESSION_MASK {
+            0 | 1 => None,
+            2 => Some("Quantum"),
+            3 => Some("LZX"),
+            _ => return Err(invalid("unknown cabinet compression").into()),
+        };
+
+        if let Some(name) = name {
+            let message = Message::UnsupportedCabinetCompression { name };
+            return Err(ReadError::unsupported(message));
+        }
+
+        Ok(Self {
+            index,
+            next: u64::from(folder.offset),
+            blocks: folder.blocks,
+            start: 0,
+            block: Vec::new(),
+            inflate: (folder.compression & COMPRESSION_MASK == 1).then(Inflate::new),
+        })
+    }
+
+    /// Advance to the next block. An uncompressed one which ends before
+    /// `position` is not read.
+    fn next_block<R>(
+        &mut self,
+        file: &mut CompoundFile<R>,
+        stream: &OpenStream,
+        reserve: usize,
+        position: u64,
+    ) -> Result<(), ReadError>
+    where
+        R: Read + Seek,
+    {
+        let Some(blocks) = self.blocks.checked_sub(1) else {
+            return Err(invalid("file ends after its cabinet folder").into());
+        };
+
+        let mut header = [0; 8];
+        file.read_exact_at(stream, self.next, &mut header)?;
+
+        let checksum = u32_at(&header, 0)?;
+        let stored = usize::from(u16_at(&header, 4)?);
+        let size = usize::from(u16_at(&header, 6)?);
+
+        if size == 0 {
+            return Err(ReadError::unsupported(Message::SplitCabinet));
+        }
+
+        if size > CFDATA_BLOCK_SIZE || (self.inflate.is_none() && stored != size) {
+            return Err(invalid("bad size of a cabinet data block").into());
+        }
+
+        let start = self.start.saturating_add(self.block.len() as u64);
+        let after_header = self.next.saturating_add(header.len() as u64);
+        let next = after_header.saturating_add(reserve.saturating_add(stored) as u64);
+
+        if self.inflate.is_none() && start.saturating_add(size as u64) <= position {
+            self.start = start.saturating_add(size as u64);
+            self.block.clear();
+            self.next = next;
+            self.blocks = blocks;
+            return Ok(());
+        }
+
+        // Both are limited by the size of their fields.
+        let mut reserved = vec![0; reserve];
+        let mut data = vec![0; stored];
+        file.read_exact_at(stream, after_header, &mut reserved)?;
+        file.read_exact_at(
+            stream,
+            after_header.saturating_add(reserve as u64),
+            &mut data,
+        )?;
+
+        if checksum != 0 {
+            let mut sizes = header.get(4..).unwrap_or_default().to_vec();
+            sizes.extend_from_slice(&reserved);
+
+            if cab_checksum(&sizes, cab_checksum(&data, 0)) != checksum {
+                return Err(Message::ChecksumMismatch.into());
+            }
+        }
+
+        self.block = match &mut self.inflate {
+            Some(inflate) => inflate.block(&data, size)?,
+            None => data,
+        };
+        self.start = start;
+        self.next = next;
+        self.blocks = blocks;
+        Ok(())
+    }
+}
+
+/// Decompresses MSZIP blocks.
+struct Inflate {
+    stream: Decompress,
+    /// The end of what was decompressed before.
+    window: Vec<u8>,
+}
+
+impl Inflate {
+    fn new() -> Self {
+        Self {
+            stream: Decompress::new(false),
+            window: Vec::new(),
+        }
+    }
+
+    fn block(&mut self, data: &[u8], size: usize) -> Result<Vec<u8>, Error> {
+        let data = data
+            .strip_prefix(b"CK")
+            .context(invalid("missing signature of an MSZIP block"))?;
+
+        // Each block is a deflate stream of its own which may refer to the data
+        // of those before it. That is made available by first decompressing it
+        // as a block which is stored as it is.
+        self.stream.reset(false);
+
+        if !self.window.is_empty() {
+            let len = u16::try_from(self.window.len()).context(invalid("bad MSZIP window"))?;
+            let mut stored = vec![0];
+            stored.extend_from_slice(&len.to_le_bytes());
+            stored.extend_from_slice(&(!len).to_le_bytes());
+            stored.extend_from_slice(&self.window);
+
+            let (out, _) = self.run(&stored, self.window.len())?;
+
+            if out != self.window {
+                return Err(invalid("bad MSZIP window").into());
+            }
+        }
+
+        let (out, ended) = self.run(data, size)?;
+
+        if !ended || out.len() != size {
+            return Err(invalid("bad size of an MSZIP block").into());
+        }
+
+        self.window.extend_from_slice(&out);
+        let excess = self.window.len().saturating_sub(WINDOW_SIZE);
+        self.window.drain(..excess);
+        Ok(out)
+    }
+
+    /// Decompress up to one byte more than `size`, and whether that was all of
+    /// the stream.
+    fn run(&mut self, mut input: &[u8], size: usize) -> Result<(Vec<u8>, bool), Error> {
+        let mut out = vec![0; size.saturating_add(1)];
+        let mut len = 0usize;
+
+        let ended = loop {
+            let before = (self.stream.total_in(), self.stream.total_out());
+            let status = self
+                .stream
+                .decompress(
+                    input,
+                    out.get_mut(len..).unwrap_or_default(),
+                    FlushDecompress::None,
+                )
+                .ok()
+                .context(invalid("bad MSZIP data"))?;
+
+            let read = self.stream.total_in().saturating_sub(before.0) as usize;
+            let written = self.stream.total_out().saturating_sub(before.1) as usize;
+            input = input.get(read..).unwrap_or_default();
+            len = len.saturating_add(written);
+
+            if matches!(status, Status::StreamEnd) {
+                break true;
+            }
+
+            if read == 0 && written == 0 {
+                break false;
+            }
+        };
+
+        out.truncate(len);
+        Ok((out, ended))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::io::{self, Cursor, SeekFrom};
+    use std::rc::Rc;
+
+    use flate2::{Compress, Compression, FlushCompress};
+
+    use super::*;
+    use crate::msi::cfb::{INSTALLER_CLSID, Stream, write_cfb};
+
+    /// The compressed data of a block, and its size once decompressed.
+    type Block = (Vec<u8>, usize);
+
+    /// Data which can only be compressed by referring to the previous block,
+    /// from the second one on.
+    fn repeated(len: usize) -> Vec<u8> {
+        let mut state = 1u32;
+        let block = (0..32_000).map(|_| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (state >> 16) as u8
+        });
+        let block = block.collect::<Vec<_>>();
+        block.into_iter().cycle().take(len).collect()
+    }
+
+    fn uncompressed(data: &[u8]) -> Vec<Block> {
+        let blocks = data.chunks(CFDATA_BLOCK_SIZE);
+        blocks.map(|data| (data.to_vec(), data.len())).collect()
+    }
+
+    fn mszip(data: &[u8]) -> Vec<Block> {
+        let mut compress = Compress::new(Compression::best(), false);
+
+        let blocks = data.chunks(CFDATA_BLOCK_SIZE).map(|data| {
+            let mut out = Vec::with_capacity(data.len() * 2 + 100);
+            compress
+                .compress_vec(data, &mut out, FlushCompress::Sync)
+                .unwrap();
+            // An empty last block to end the stream, which keeps the window of
+            // the compressor.
+            let block = [b"CK", &out[..], &[1, 0, 0, 0xff, 0xff]].concat();
+            (block, data.len())
+        });
+        blocks.collect()
+    }
+
+    /// Write a cabinet with the given folders, as `(compression, blocks)`, and
+    /// files, as `(name, folder, offset, size)`.
+    fn cabinet(
+        folders: &[(u16, Vec<Block>)],
+        files: &[(&str, u16, usize, usize)],
+        flags: u16,
+    ) -> Vec<u8> {
+        let reserve = |len: usize| match flags & FLAG_RESERVE {
+            0 => Vec::new(),
+            _ => vec![0xa5; len],
+        };
+
+        let mut optional = Vec::new();
+        if flags & FLAG_RESERVE != 0 {
+            optional.extend_from_slice(&[10, 0, 3, 8]);
+            optional.extend(reserve(10));
+        }
+        if flags & FLAG_PREVIOUS != 0 {
+            optional.extend_from_slice(b"before.cab\0disk 1\0");
+        }
+        if flags & FLAG_NEXT != 0 {
+            optional.extend_from_slice(b"after.cab\0\0");
+        }
+
+        let mut entries = Vec::new();
+        for (name, folder, offset, size) in files {
+            entries.extend_from_slice(&(*size as u32).to_le_bytes());
+            entries.extend_from_slice(&(*offset as u32).to_le_bytes());
+            entries.extend_from_slice(&folder.to_le_bytes());
+            entries.extend_from_slice(&[0; 6]);
+            entries.extend_from_slice(name.as_bytes());
+            entries.push(0);
+        }
+
+        let files_offset =
+            CFHEADER_SIZE + optional.len() + folders.len() * (CFFOLDER_SIZE + reserve(3).len());
+        let data_offset = files_offset + entries.len();
+
+        let mut table = Vec::new();
+        let mut data = Vec::new();
+        for (compression, blocks) in folders {
+            table.extend_from_slice(&((data_offset + data.len()) as u32).to_le_bytes());
+            table.extend_from_slice(&(blocks.len() as u16).to_le_bytes());
+            table.extend_from_slice(&compression.to_le_bytes());
+            table.extend(reserve(3));
+
+            for (block, size) in blocks {
+                let mut sizes = Vec::new();
+                sizes.extend_from_slice(&(block.len() as u16).to_le_bytes());
+                sizes.extend_from_slice(&(*size as u16).to_le_bytes());
+                sizes.extend(reserve(8));
+                let checksum = cab_checksum(&sizes, cab_checksum(block, 0));
+                data.extend_from_slice(&checksum.to_le_bytes());
+                data.extend(sizes);
+                data.extend_from_slice(block);
+            }
+        }
+
+        let mut out = b"MSCF\0\0\0\0".to_vec();
+        out.extend_from_slice(&((data_offset + data.len()) as u32).to_le_bytes());
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&(files_offset as u32).to_le_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0, 3, 1]);
+        out.extend_from_slice(&(folders.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&[0; 4]);
+        [out, optional, table, entries, data].concat()
+    }
+
+    /// Counts what is read, and fails when asked to.
+    struct Input {
+        inner: Cursor<Vec<u8>>,
+        read: Rc<Cell<usize>>,
+        fail: Rc<Cell<Option<io::ErrorKind>>>,
+    }
+
+    impl Read for Input {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if let Some(kind) = self.fail.take() {
+                return Err(io::Error::new(kind, "input"));
+            }
+
+            let n = self.inner.read(buf)?;
+            self.read.set(self.read.get() + n);
+            Ok(n)
+        }
+    }
+
+    impl Seek for Input {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(position)
+        }
+    }
+
+    struct Fixture {
+        file: CompoundFile<Input>,
+        cabinet: Cabinet,
+        read: Rc<Cell<usize>>,
+        fail: Rc<Cell<Option<io::ErrorKind>>>,
+    }
+
+    impl Fixture {
+        fn new(cabinet: Vec<u8>) -> Result<Self, ReadError> {
+            let mut out = Vec::new();
+            let stream = Stream {
+                name: "cab".to_owned(),
+                data: cabinet,
+            };
+            write_cfb(&mut out, INSTALLER_CLSID, vec![stream]).unwrap();
+
+            let read = Rc::new(Cell::new(0));
+            let fail = Rc::new(Cell::new(None));
+            let mut file = CompoundFile::new(Input {
+                inner: Cursor::new(out),
+                read: read.clone(),
+                fail: fail.clone(),
+            })
+            .unwrap();
+            let stream = file.stream("cab").unwrap().unwrap();
+            let cabinet = Cabinet::new(&mut file, stream)?;
+
+            Ok(Self {
+                file,
+                cabinet,
+                read,
+                fail,
+            })
+        }
+
+        fn read(&mut self, name: &str) -> Result<Vec<u8>, ReadError> {
+            let entry = self.cabinet.entry(name.as_bytes()).unwrap();
+            let mut out = Vec::new();
+            let mut part = [0; 10_000];
+
+            loop {
+                let position = out.len() as u64;
+                match self
+                    .cabinet
+                    .read_at(&mut self.file, entry, position, &mut part)?
+                {
+                    0 => return Ok(out),
+                    n => out.extend_from_slice(&part[..n]),
+                }
+            }
+        }
+    }
+
+    fn message(result: Result<Vec<u8>, ReadError>) -> (io::ErrorKind, String) {
+        match result.unwrap_err() {
+            ReadError::Package(kind, error) => (kind, error.to_string()),
+            ReadError::Input(error) => panic!("{error}"),
+        }
+    }
+
+    #[test]
+    fn folders_and_reserved_areas() {
+        let a = repeated(100_000);
+        let b = a.iter().rev().copied().collect::<Vec<_>>();
+        let compressed = mszip(&a);
+        assert!(compressed[1].0.len() < 1000, "refers to the first block");
+
+        for flags in 0..8 {
+            let cabinet = cabinet(
+                &[(1, compressed.clone()), (0, uncompressed(&b))],
+                &[
+                    ("first", 0, 0, 40_000),
+                    ("empty", 0, 40_000, 0),
+                    ("second", 0, 40_000, 60_000),
+                    ("third", 1, 0, 1),
+                    ("fourth", 1, 1, 99_999),
+                ],
+                flags,
+            );
+            let mut fixture = Fixture::new(cabinet).unwrap();
+
+            // In order, and then backwards.
+            for order in [[0, 1, 2, 3, 4], [4, 3, 2, 1, 0]] {
+                for index in order {
+                    let (name, expected) = [
+                        ("first", &a[..40_000]),
+                        ("empty", &[]),
+                        ("second", &a[40_000..]),
+                        ("third", &b[..1]),
+                        ("fourth", &b[1..]),
+                    ][index];
+                    assert!(fixture.read(name).unwrap() == expected, "{flags} {name}");
+                }
+            }
+
+            assert!(fixture.cabinet.entry(b"other").is_none());
+        }
+    }
+
+    #[test]
+    fn mszip_window() {
+        let data = repeated(CFDATA_BLOCK_SIZE);
+        let mut blocks = mszip(&data);
+        // A match of 258 bytes which are 32768 bytes back.
+        blocks.push((b"CK\x1b\xbd\xff\x1f\0".to_vec(), 258));
+
+        let file = [("a", 0, CFDATA_BLOCK_SIZE, 258)];
+        let cabinet = cabinet(&[(1, blocks)], &file, 0);
+        assert_eq!(
+            Fixture::new(cabinet).unwrap().read("a").unwrap(),
+            data[..258]
+        );
+    }
+
+    #[test]
+    fn reads_a_folder_once() {
+        let data = repeated(CFDATA_BLOCK_SIZE * 20);
+        let names = (0..640).map(|n| format!("F{n}")).collect::<Vec<_>>();
+        let files = names.iter().enumerate();
+        let files = files.map(|(n, name)| (name.as_str(), 0, n * 1024, 1024));
+        let files = files.collect::<Vec<_>>();
+
+        for folder in [(1, mszip(&data)), (0, uncompressed(&data))] {
+            let size = folder.1.iter().map(|(data, _)| data.len() + 8).sum();
+            let mut fixture = Fixture::new(cabinet(&[folder], &files, 0)).unwrap();
+            fixture.read.set(0);
+
+            for (n, name) in names.iter().enumerate() {
+                let expected = &data[n * 1024..][..1024];
+                assert!(fixture.read(name).unwrap() == expected, "{name}");
+            }
+
+            assert_eq!(fixture.read.get(), size);
+        }
+
+        // Uncompressed blocks before the file are not read.
+        let folder = (0, uncompressed(&data));
+        let mut fixture = Fixture::new(cabinet(&[folder], &files, 0)).unwrap();
+        fixture.read.set(0);
+        assert!(fixture.read("F639").unwrap() == data[639 * 1024..]);
+        assert_eq!(fixture.read.get(), CFDATA_BLOCK_SIZE + 20 * 8);
+    }
+
+    #[test]
+    fn checksums() {
+        let blocks = vec![(b"contents".to_vec(), 8)];
+        let mut data = cabinet(&[(0, blocks)], &[("a", 0, 0, 8)], FLAG_RESERVE);
+        let block = data.len() - 8 - 8 - 8;
+
+        // The reserved area is part of what is checked.
+        for index in [block + 8, data.len() - 1] {
+            data[index] ^= 1;
+            let result = Fixture::new(data.clone()).unwrap().read("a");
+            assert_eq!(
+                message(result),
+                (io::ErrorKind::InvalidData, "checksum mismatch".to_owned())
+            );
+            data[index] ^= 1;
+        }
+
+        data[block..block + 4].fill(0);
+        *data.last_mut().unwrap() = b'!';
+        let contents = Fixture::new(data).unwrap().read("a").unwrap();
+        assert_eq!(contents, b"content!");
+    }
+
+    #[test]
+    fn unsupported_cabinets() {
+        let read = |compression, folder, size| {
+            let blocks = vec![(b"data".to_vec(), size)];
+            let data = cabinet(&[(compression, blocks)], &[("a", folder, 0, 4)], 0);
+            message(Fixture::new(data).unwrap().read("a"))
+        };
+
+        let split = "files split between several cabinets are not supported";
+        for (compression, folder, size, expected) in [
+            (0x1503, 0, 4, "unsupported cabinet compression LZX"),
+            (0x0e72, 0, 4, "unsupported cabinet compression Quantum"),
+            (0, 0xfffd, 4, split),
+            (0, 0xfffe, 4, split),
+            (0, 0xffff, 4, split),
+            (0, 0, 0, split),
+        ] {
+            assert_eq!(
+                read(compression, folder, size),
+                (io::ErrorKind::Unsupported, expected.to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_cabinets() {
+        let deflated = mszip(b"data").remove(0).0;
+        let unterminated = deflated[..deflated.len() - 5].to_vec();
+
+        for (compression, block, size) in [
+            // An unknown compression.
+            (4, b"data".to_vec(), 4),
+            // Sizes which do not match.
+            (0, b"data".to_vec(), 5),
+            (1, deflated.clone(), 3),
+            (1, deflated.clone(), 5),
+            (1, deflated.clone(), CFDATA_BLOCK_SIZE + 1),
+            (1, unterminated, 4),
+            (1, b"CK\xff\xff".to_vec(), 4),
+            (1, b"CK".to_vec(), 4),
+            (1, b"C".to_vec(), 4),
+            (1, deflated[2..].to_vec(), 4),
+        ] {
+            let data = cabinet(&[(compression, vec![(block, size)])], &[("a", 0, 0, 3)], 0);
+            let (kind, _) = message(Fixture::new(data).unwrap().read("a"));
+            assert_eq!(kind, io::ErrorKind::InvalidData, "{compression} {size}");
+        }
+
+        // A file in an unknown folder, and one which ends after its folder.
+        for file in [("a", 1, 0, 4), ("a", 0, 1, 4), ("a", 0, 1000, 4)] {
+            let data = cabinet(&[(0, uncompressed(b"data"))], &[file], 0);
+            let (kind, _) = message(Fixture::new(data).unwrap().read("a"));
+            assert_eq!(kind, io::ErrorKind::InvalidData);
+        }
+
+        let long = "x".repeat(MAX_STRING_SIZE);
+        assert!(Fixture::new(cabinet(&[], &[(&long, 0, 0, 0)], 0)).is_ok());
+        let long = "x".repeat(MAX_STRING_SIZE + 1);
+        assert!(Fixture::new(cabinet(&[], &[(&long, 0, 0, 0)], 0)).is_err());
+        assert!(Fixture::new(b"MSCE".repeat(20)).is_err());
+    }
+
+    #[test]
+    fn truncated_and_changed_cabinets() {
+        let data = repeated(40_000)[31_000..].to_vec();
+        let folders = [(1, mszip(&data)), (0, uncompressed(&data[..100]))];
+        let files = [("a", 0, 10, 8000), ("b", 1, 1, 99)];
+        let expected = [&data[10..8010], &data[1..100]];
+        let cabinet = cabinet(&folders, &files, FLAG_RESERVE | FLAG_NEXT);
+
+        for len in 1..cabinet.len() {
+            let Ok(mut fixture) = Fixture::new(cabinet[..len].to_vec()) else {
+                continue;
+            };
+
+            assert_eq!(fixture.read("a").ok().as_deref(), {
+                let end = cabinet.len() - 8 - 8 - 100;
+                (len >= end).then_some(expected[0])
+            });
+            let (kind, _) = message(fixture.read("b"));
+            assert_eq!(kind, io::ErrorKind::UnexpectedEof);
+        }
+
+        let mut cabinet = cabinet;
+
+        for index in 0..cabinet.len() {
+            let byte = cabinet[index];
+
+            for value in [0, 0xff, byte ^ 1, byte ^ 0x80] {
+                cabinet[index] = value;
+
+                if let Ok(mut fixture) = Fixture::new(cabinet.clone()) {
+                    for name in ["a", "b"] {
+                        if fixture.cabinet.entry(name.as_bytes()).is_some() {
+                            let _ = fixture.read(name);
+                        }
+                    }
+                }
+            }
+
+            cabinet[index] = byte;
+        }
+    }
+
+    #[test]
+    fn input_errors() {
+        let data = repeated(100_000);
+        let cabinet = cabinet(&[(1, mszip(&data))], &[("a", 0, 0, data.len())], 0);
+        let mut fixture = Fixture::new(cabinet).unwrap();
+        let entry = fixture.cabinet.entry(b"a").unwrap();
+        let mut out = Vec::new();
+        let mut part = [0; 10_000];
+
+        // Reading can continue after a failure.
+        while out.len() < data.len() {
+            fixture.fail.set(Some(io::ErrorKind::TimedOut));
+
+            let mut read = || {
+                let position = out.len() as u64;
+                let Fixture { file, cabinet, .. } = &mut fixture;
+                cabinet.read_at(file, entry, position, &mut part)
+            };
+
+            let n = match read() {
+                Err(ReadError::Input(error)) => {
+                    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                    assert_eq!(error.to_string(), "input");
+                    read().unwrap()
+                }
+                result => result.unwrap(),
+            };
+
+            out.extend_from_slice(&part[..n]);
+        }
+
+        assert!(out == data);
+
+        fixture.fail.set(Some(io::ErrorKind::Interrupted));
+        assert!(fixture.read("a").unwrap() == data);
+    }
 }

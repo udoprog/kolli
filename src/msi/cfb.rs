@@ -348,6 +348,8 @@ fn write_dir_entry(out: &mut Vec<u8>, node: &DirNode) {
 const MAX_FAT_ENTRIES: usize = 16 * 1024 * 1024;
 /// Upper limit of the sectors held of the directory, in bytes.
 const MAX_DIRECTORY_SIZE: usize = 16 * 1024 * 1024;
+/// How much is read at a time of a stream which is read whole.
+const READ_SIZE: usize = 32 * 1024;
 
 struct Entry {
     start: u32,
@@ -575,12 +577,13 @@ where
     }
 
     /// Open the stream with the given encoded name.
-    pub(crate) fn stream(&mut self, name: &str) -> Result<Option<StreamReader<'_, R>>, Error> {
+    pub(crate) fn stream(&self, name: &str) -> Result<Option<OpenStream>, Error> {
         let Some(&Entry { start, size }) = self.streams.get(name) else {
             return Ok(None);
         };
 
         let mini = size < MINI_STREAM_CUTOFF as u64;
+        let mut sectors = Vec::new();
 
         if size > 0 {
             let (fat, unit) = if mini {
@@ -589,18 +592,109 @@ where
                 (&self.fat, self.sector_size)
             };
 
-            if (chain_len(fat, start)? as u64) < size.div_ceil(unit as u64) {
+            sectors = chain(fat, start)?;
+
+            if (sectors.len() as u64) < size.div_ceil(unit as u64) {
                 return Err(invalid("stream is shorter than its size").into());
             }
         }
 
-        Ok(Some(StreamReader {
-            file: self,
+        Ok(Some(OpenStream {
             mini,
-            sector: start,
-            offset: 0,
-            remaining: size,
+            sectors,
+            size,
         }))
+    }
+
+    /// Read some of a stream, or nothing at the end of it.
+    pub(crate) fn read_at(
+        &mut self,
+        stream: &OpenStream,
+        position: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, ReadError> {
+        let remaining = stream.size.saturating_sub(position);
+        let want = usize::try_from(remaining).map_or(buf.len(), |n| n.min(buf.len()));
+
+        if want == 0 {
+            return Ok(0);
+        }
+
+        let unit = match stream.mini {
+            true => MINI_SECTOR_SIZE,
+            false => self.sector_size,
+        } as u64;
+        let offset = position % unit;
+        let sectors = usize::try_from(position / unit)
+            .ok()
+            .and_then(|index| stream.sectors.get(index..))
+            .unwrap_or_default();
+        let (&first, rest) = sectors
+            .split_first()
+            .context(invalid("stream is shorter than its size"))?;
+
+        let mut available = unit - offset;
+
+        let start = if stream.mini {
+            let position = u64::from(first) * unit + offset;
+            let size = self.sector_size as u64;
+            let sector = usize::try_from(position / size)
+                .ok()
+                .filter(|_| position < self.mini_size)
+                .and_then(|index| self.mini_sectors.get(index))
+                .context(invalid("stream is outside of the mini stream"))?;
+            self.sector_offset(*sector) + position % size
+        } else {
+            // Read adjacent sectors at once.
+            let mut last = first;
+
+            for &next in rest {
+                if available >= want as u64 || last.checked_add(1) != Some(next) {
+                    break;
+                }
+
+                last = next;
+                available = available.saturating_add(unit);
+            }
+
+            self.sector_offset(first) + offset
+        };
+
+        let len = usize::try_from(available).map_or(want, |n| n.min(want));
+        let buf = buf.get_mut(..len).unwrap_or_default();
+        self.input
+            .seek(SeekFrom::Start(start))
+            .map_err(ReadError::Input)?;
+
+        loop {
+            match self.input.read(buf) {
+                Ok(0) => return Err(ReadError::truncated()),
+                Ok(n) => return Ok(n),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(ReadError::Input(error)),
+            }
+        }
+    }
+
+    /// Fill `buf` from a stream.
+    pub(crate) fn read_exact_at(
+        &mut self,
+        stream: &OpenStream,
+        mut position: u64,
+        mut buf: &mut [u8],
+    ) -> Result<(), ReadError> {
+        while !buf.is_empty() {
+            let n = self.read_at(stream, position, buf)?;
+
+            if n == 0 {
+                return Err(ReadError::truncated());
+            }
+
+            position = position.saturating_add(n as u64);
+            buf = buf.get_mut(n..).unwrap_or_default();
+        }
+
+        Ok(())
     }
 
     /// Read a whole stream, taking its size from `budget`.
@@ -609,100 +703,66 @@ where
         name: &str,
         budget: &mut u64,
     ) -> Result<Option<Vec<u8>>, Error> {
-        let Some(mut stream) = self.stream(name)? else {
+        let Some(stream) = self.stream(name)? else {
             return Ok(None);
         };
 
         *budget = budget
-            .checked_sub(stream.remaining)
+            .checked_sub(stream.size)
             .context(Message::MetadataTooLarge)?;
 
         let mut out = Vec::new();
-        stream
-            .read_to_end(&mut out)
-            .context(Message::ReadingPackage)?;
-        Ok(Some(out))
+        let mut part = vec![0; READ_SIZE];
+
+        loop {
+            let n = match self.read_at(&stream, out.len() as u64, &mut part) {
+                Ok(0) => return Ok(Some(out)),
+                Ok(n) => n,
+                Err(ReadError::Input(error)) => {
+                    return Err(error).context(Message::ReadingPackage);
+                }
+                Err(ReadError::Package(_, error)) => return Err(error),
+            };
+
+            out.extend_from_slice(part.get(..n).unwrap_or_default());
+        }
     }
 }
 
-/// Reader of a single stream, whose chain was checked when it was opened.
-pub(crate) struct StreamReader<'a, R> {
-    file: &'a mut CompoundFile<R>,
+/// The sectors of a stream, with which parts of it can be read in any order.
+pub(crate) struct OpenStream {
     mini: bool,
-    sector: u32,
-    /// Offset in `sector`, which is its size once all of it is read.
-    offset: usize,
-    remaining: u64,
+    sectors: Vec<u32>,
+    size: u64,
 }
 
-impl<R> Read for StreamReader<'_, R>
-where
-    R: Read + Seek,
-{
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let want = usize::try_from(self.remaining).map_or(buf.len(), |n| n.min(buf.len()));
+/// Why reading a stream failed, which keeps errors of the input apart from
+/// those of the package.
+#[derive(Debug)]
+pub(crate) enum ReadError {
+    Input(io::Error),
+    Package(io::ErrorKind, Error),
+}
 
-        if want == 0 {
-            return Ok(0);
-        }
+impl ReadError {
+    pub(crate) fn truncated() -> Self {
+        Self::Package(io::ErrorKind::UnexpectedEof, Message::Truncated.into())
+    }
 
-        let (fat, unit) = if self.mini {
-            (&self.file.mini_fat, MINI_SECTOR_SIZE)
-        } else {
-            (&self.file.fat, self.file.sector_size)
-        };
+    pub(crate) fn unsupported(message: Message) -> Self {
+        Self::Package(io::ErrorKind::Unsupported, message.into())
+    }
+}
 
-        if self.offset >= unit {
-            self.sector = next_sector(fat, self.sector)
-                .map_err(io::Error::other)?
-                .ok_or(io::ErrorKind::UnexpectedEof)?;
-            self.offset = 0;
-        }
+impl From<Error> for ReadError {
+    fn from(error: Error) -> Self {
+        Self::Package(io::ErrorKind::InvalidData, error)
+    }
+}
 
-        let mut available = unit - self.offset;
-
-        let position = if self.mini {
-            let position = u64::from(self.sector) * unit as u64 + self.offset as u64;
-
-            if position >= self.file.mini_size {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-
-            let size = self.file.sector_size as u64;
-            let sector = usize::try_from(position / size)
-                .ok()
-                .and_then(|index| self.file.mini_sectors.get(index))
-                .ok_or(io::ErrorKind::UnexpectedEof)?;
-            self.file.sector_offset(*sector) + position % size
-        } else {
-            // Read adjacent sectors at once.
-            let mut last = self.sector;
-
-            while available < want
-                && let Ok(Some(next)) = next_sector(fat, last)
-                && last.checked_add(1) == Some(next)
-            {
-                last = next;
-                available = available.saturating_add(unit);
-            }
-
-            self.file.sector_offset(self.sector) + self.offset as u64
-        };
-
-        let buf = buf
-            .get_mut(..want.min(available))
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        self.file.input.seek(SeekFrom::Start(position))?;
-        let n = self.file.input.read(buf)?;
-
-        let Some(end) = n.checked_sub(1).map(|n| self.offset.saturating_add(n)) else {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        };
-
-        self.sector = self.sector.saturating_add((end / unit) as u32);
-        self.offset = end % unit + 1;
-        self.remaining = self.remaining.saturating_sub(n as u64);
-        Ok(n)
+impl From<Message> for ReadError {
+    fn from(message: Message) -> Self {
+        Error::from(message).into()
     }
 }
 
@@ -714,32 +774,21 @@ fn next_sector(fat: &[u32], id: u32) -> Result<Option<u32>, Error> {
     }
 }
 
-/// Call `f` with each sector of a chain. One longer than the table has a cycle.
-fn walk_chain(fat: &[u32], start: u32, mut f: impl FnMut(u32)) -> Result<(), Error> {
-    let mut next = (start != ENDOFCHAIN).then_some(start);
-
-    for _ in 0..=fat.len() {
-        let Some(id) = next else {
-            return Ok(());
-        };
-
-        next = next_sector(fat, id)?;
-        f(id);
-    }
-
-    Err(invalid("cycle in a sector chain").into())
-}
-
+/// The sectors of a chain. One longer than the table has a cycle.
 fn chain(fat: &[u32], start: u32) -> Result<Vec<u32>, Error> {
     let mut out = Vec::new();
-    walk_chain(fat, start, |id| out.push(id))?;
-    Ok(out)
-}
+    let mut next = (start != ENDOFCHAIN).then_some(start);
 
-fn chain_len(fat: &[u32], start: u32) -> Result<usize, Error> {
-    let mut len = 0usize;
-    walk_chain(fat, start, |_| len = len.saturating_add(1))?;
-    Ok(len)
+    while let Some(id) = next {
+        if out.len() >= fat.len() {
+            return Err(invalid("cycle in a sector chain").into());
+        }
+
+        next = next_sector(fat, id)?;
+        out.push(id);
+    }
+
+    Ok(out)
 }
 
 fn u32s(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
@@ -903,14 +952,14 @@ mod tests {
             let data = pattern(len);
             let file = write(&[("data", &data)]);
             let mut file = CompoundFile::new(Cursor::new(file)).unwrap();
+            let stream = file.stream("data").unwrap().unwrap();
 
             for size in [1, 63, 64, 100, 512, 5000] {
-                let mut stream = file.stream("data").unwrap().unwrap();
                 let mut part = vec![0; size];
                 let mut out = Vec::new();
 
                 loop {
-                    match stream.read(&mut part).unwrap() {
+                    match file.read_at(&stream, out.len() as u64, &mut part).unwrap() {
                         0 => break,
                         n => out.extend_from_slice(&part[..n]),
                     }
@@ -919,19 +968,18 @@ mod tests {
                 assert!(out == data, "{len} in parts of {size}");
             }
 
-            // Dropping a partly read stream does not affect the next one.
-            let mut part = [0; 10];
-            file.stream("data")
-                .unwrap()
-                .unwrap()
-                .read_exact(&mut part)
-                .unwrap();
-            file.stream("data")
-                .unwrap()
-                .unwrap()
-                .read_exact(&mut part)
-                .unwrap();
-            assert_eq!(part, data[..10]);
+            for at in [len - 100, 511, 64, 0] {
+                let mut part = [0; 100];
+                file.read_exact_at(&stream, at as u64, &mut part).unwrap();
+                assert_eq!(part, data[at..at + 100]);
+            }
+
+            let error = file.read_exact_at(&stream, len as u64 - 99, &mut [0; 100]);
+            assert!(matches!(
+                error,
+                Err(ReadError::Package(io::ErrorKind::UnexpectedEof, _))
+            ));
+            assert_eq!(file.read_at(&stream, u64::MAX, &mut [0; 1]).unwrap(), 0);
         }
     }
 

@@ -25,7 +25,7 @@ impl Error {
 
     /// Wrap this in an [`io::Error`], for use in implementations of
     /// [`io::Read`].
-    #[cfg(any(feature = "deb", feature = "rpm"))]
+    #[cfg(any(feature = "deb", feature = "msi", feature = "rpm"))]
     pub(crate) fn into_io(self, kind: io::ErrorKind) -> io::Error {
         io::Error::new(kind, self)
     }
@@ -183,9 +183,9 @@ pub(crate) enum Message {
     ReadingEntry,
     #[cfg(any(feature = "deb", feature = "rpm"))]
     Decompressing,
-    #[cfg(any(feature = "deb", feature = "rpm"))]
+    #[cfg(any(feature = "deb", feature = "msi", feature = "rpm"))]
     Truncated,
-    #[cfg(any(feature = "deb", feature = "rpm"))]
+    #[cfg(any(feature = "deb", feature = "msi", feature = "rpm"))]
     ChecksumMismatch,
     #[cfg(any(feature = "deb", feature = "msi", feature = "rpm"))]
     InvalidPackage {
@@ -230,6 +230,22 @@ pub(crate) enum Message {
     },
     #[cfg(feature = "msi")]
     CabinetTooLarge,
+    #[cfg(feature = "msi")]
+    OutsideCabinet,
+    #[cfg(feature = "msi")]
+    ExternalCabinet {
+        name: String,
+    },
+    #[cfg(feature = "msi")]
+    MissingCabinet {
+        name: String,
+    },
+    #[cfg(feature = "msi")]
+    SplitCabinet,
+    #[cfg(feature = "msi")]
+    UnsupportedCabinetCompression {
+        name: &'static str,
+    },
     #[cfg(feature = "msix")]
     FinishingZip,
     #[cfg(feature = "msix")]
@@ -328,9 +344,9 @@ impl fmt::Display for Message {
             Self::ReadingEntry => write!(f, "reading archive entry"),
             #[cfg(any(feature = "deb", feature = "rpm"))]
             Self::Decompressing => write!(f, "decompressing package"),
-            #[cfg(any(feature = "deb", feature = "rpm"))]
+            #[cfg(any(feature = "deb", feature = "msi", feature = "rpm"))]
             Self::Truncated => write!(f, "package is truncated"),
-            #[cfg(any(feature = "deb", feature = "rpm"))]
+            #[cfg(any(feature = "deb", feature = "msi", feature = "rpm"))]
             Self::ChecksumMismatch => write!(f, "checksum mismatch"),
             #[cfg(any(feature = "deb", feature = "msi", feature = "rpm"))]
             Self::InvalidPackage { reason } => write!(f, "invalid package: {reason}"),
@@ -360,6 +376,25 @@ impl fmt::Display for Message {
             Self::UnsupportedEntry { reason } => write!(f, "unsupported archive entry: {reason}"),
             #[cfg(feature = "msi")]
             Self::CabinetTooLarge => write!(f, "CAB archive size exceeds 4 GiB limit"),
+            #[cfg(feature = "msi")]
+            Self::OutsideCabinet => {
+                write!(f, "files stored outside of a cabinet are not supported")
+            }
+            #[cfg(feature = "msi")]
+            Self::ExternalCabinet { name } => write!(
+                f,
+                "cabinet `{name}` is outside of the package, which is not supported"
+            ),
+            #[cfg(feature = "msi")]
+            Self::MissingCabinet { name } => write!(f, "missing cabinet `{name}`"),
+            #[cfg(feature = "msi")]
+            Self::SplitCabinet => {
+                write!(f, "files split between several cabinets are not supported")
+            }
+            #[cfg(feature = "msi")]
+            Self::UnsupportedCabinetCompression { name } => {
+                write!(f, "unsupported cabinet compression {name}")
+            }
             #[cfg(feature = "msix")]
             Self::FinishingZip => write!(f, "finishing MSIX archive"),
             #[cfg(feature = "msix")]

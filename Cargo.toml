@@ -21,7 +21,7 @@ default = ["deb", "msi", "msix", "rpm"]
 # Debian packages.
 deb = ["dep:ar", "dep:flate2", "dep:liblzma", "dep:md5", "dep:ruzstd", "dep:tar"]
 # Windows Installer packages.
-msi = ["dep:sha2"]
+msi = ["dep:flate2", "dep:sha2"]
 # Windows MSIX packages.
 msix = ["dep:base64", "dep:flate2", "dep:quick-xml", "dep:sha2", "dep:zip"]
 # RPM packages.
