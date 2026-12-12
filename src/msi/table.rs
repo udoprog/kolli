@@ -1,6 +1,14 @@
 //! MSI database table schema and columnar row serialization (adapted from `rust-msi`).
 
-use super::stringpool::{StringPool, StringRef};
+use std::io::{Read, Seek};
+
+use crate::Error;
+use crate::error::{Context, Message};
+
+use super::cfb::{CompoundFile, u16_at, u32_at};
+use super::invalid;
+use super::streamname;
+use super::stringpool::{StringPool, StringRef, Strings};
 
 // Column type bitfield flags in `_Columns.Type`:
 const COL_VALID_BIT: i32 = 0x0100;
@@ -231,6 +239,283 @@ impl Table {
             }
         }
         out
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CellType {
+    Int16,
+    Int32,
+    Str,
+    /// Set when the row has a stream with the value.
+    Binary,
+}
+
+impl CellType {
+    fn from_bits(bits: i32) -> Result<Self, Error> {
+        if bits & COL_STRING_BIT != 0 {
+            return Ok(
+                if bits & 0xffff & !COL_NULLABLE_BIT == COL_STRING_BIT | COL_VALID_BIT {
+                    Self::Binary
+                } else {
+                    Self::Str
+                },
+            );
+        }
+
+        match bits & 0xff {
+            1 | 2 => Ok(Self::Int16),
+            4 => Ok(Self::Int32),
+            _ => Err(invalid("bad column type").into()),
+        }
+    }
+
+    fn width(self, long_refs: bool) -> usize {
+        match self {
+            Self::Int16 | Self::Binary => 2,
+            Self::Int32 => 4,
+            Self::Str => 2 + usize::from(long_refs),
+        }
+    }
+}
+
+struct CellColumn {
+    name: String,
+    ty: CellType,
+    width: usize,
+    /// Where the values of the column start.
+    offset: usize,
+}
+
+/// The rows of a table being read.
+pub(crate) struct Rows {
+    data: Vec<u8>,
+    len: usize,
+    columns: Vec<CellColumn>,
+}
+
+/// The position of a column in [`Rows`].
+#[derive(Clone, Copy)]
+pub(crate) struct ColumnIndex(usize);
+
+impl Rows {
+    fn new(
+        data: Vec<u8>,
+        schema: impl IntoIterator<Item = (String, CellType)>,
+        long_refs: bool,
+    ) -> Result<Self, Error> {
+        let mut columns = Vec::new();
+        let mut row_size = 0usize;
+
+        for (name, ty) in schema {
+            let width = ty.width(long_refs);
+            columns.push(CellColumn {
+                name,
+                ty,
+                width,
+                offset: row_size,
+            });
+            row_size = row_size.saturating_add(width);
+        }
+
+        let len = data.len().checked_div(row_size).unwrap_or(0);
+
+        if len.checked_mul(row_size) != Some(data.len()) {
+            return Err(invalid("table has a partial row").into());
+        }
+
+        for column in &mut columns {
+            column.offset = column.offset.saturating_mul(len);
+        }
+
+        Ok(Self { data, len, columns })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn column(&self, name: &str) -> Result<ColumnIndex, Error> {
+        self.columns
+            .iter()
+            .position(|c| c.name == name)
+            .map(ColumnIndex)
+            .context(invalid("missing column in a table"))
+    }
+
+    fn cell(&self, row: usize, column: ColumnIndex) -> Result<ValueRef, Error> {
+        let column = self
+            .columns
+            .get(column.0)
+            .filter(|_| row < self.len)
+            .context(invalid("table cell out of bounds"))?;
+        let offset = row
+            .saturating_mul(column.width)
+            .saturating_add(column.offset);
+
+        Ok(match column.ty {
+            CellType::Int16 => match u16_at(&self.data, offset)? {
+                0 => ValueRef::Null,
+                n => ValueRef::Int(i32::from((n ^ 0x8000) as i16)),
+            },
+            CellType::Int32 => match u32_at(&self.data, offset)? {
+                0 => ValueRef::Null,
+                n => ValueRef::Int((n ^ 0x8000_0000) as i32),
+            },
+            CellType::Str => {
+                let low = u32::from(u16_at(&self.data, offset)?);
+                let high = match column.width {
+                    3 => self.data.get(offset.saturating_add(2)).copied(),
+                    _ => None,
+                };
+                let raw = low | u32::from(high.unwrap_or(0)) << 16;
+                StringRef::from_raw(raw).map_or(ValueRef::Null, ValueRef::Str)
+            }
+            CellType::Binary => ValueRef::Null,
+        })
+    }
+
+    pub(crate) fn int(&self, row: usize, column: ColumnIndex) -> Result<Option<i32>, Error> {
+        match self.cell(row, column)? {
+            ValueRef::Null => Ok(None),
+            ValueRef::Int(n) => Ok(Some(n)),
+            ValueRef::Str(_) => Err(invalid("string in place of a number").into()),
+        }
+    }
+
+    pub(crate) fn string(
+        &self,
+        row: usize,
+        column: ColumnIndex,
+    ) -> Result<Option<StringRef>, Error> {
+        match self.cell(row, column)? {
+            ValueRef::Null => Ok(None),
+            ValueRef::Str(sref) => Ok(Some(sref)),
+            ValueRef::Int(_) => Err(invalid("number in place of a string").into()),
+        }
+    }
+}
+
+/// The strings and the schema of a package being read.
+pub(crate) struct Database {
+    pub(crate) strings: Strings,
+    tables: Rows,
+    columns: Rows,
+}
+
+impl Database {
+    pub(crate) fn new<R>(file: &mut CompoundFile<R>, budget: &mut u64) -> Result<Self, Error>
+    where
+        R: Read + Seek,
+    {
+        let mut read = |name: &'static str| {
+            file.read_stream(&streamname::encode(name, true), budget)
+                .with_context(|| Message::ReadingTable { name })?
+                .context(invalid("not an installer database"))
+        };
+
+        let strings = Strings::decode(&read("_StringPool")?, read("_StringData")?)?;
+        let long_refs = strings.long_refs();
+
+        let tables = Rows::new(
+            read("_Tables")?,
+            [("Name".to_owned(), CellType::Str)],
+            long_refs,
+        )?;
+        let columns = Rows::new(
+            read("_Columns")?,
+            [
+                ("Table".to_owned(), CellType::Str),
+                ("Number".to_owned(), CellType::Int16),
+                ("Name".to_owned(), CellType::Str),
+                ("Type".to_owned(), CellType::Int16),
+            ],
+            long_refs,
+        )?;
+
+        Ok(Self {
+            strings,
+            tables,
+            columns,
+        })
+    }
+
+    fn is_name(&self, sref: Option<StringRef>, name: &str) -> Result<bool, Error> {
+        Ok(match sref {
+            Some(sref) => self.strings.bytes(sref)? == name.as_bytes(),
+            None => false,
+        })
+    }
+
+    /// Read a table, or `None` if the package does not have it.
+    pub(crate) fn table<R>(
+        &self,
+        file: &mut CompoundFile<R>,
+        name: &'static str,
+        budget: &mut u64,
+    ) -> Result<Option<Rows>, Error>
+    where
+        R: Read + Seek,
+    {
+        let mut exists = false;
+
+        for row in 0..self.tables.len() {
+            if self.is_name(self.tables.string(row, ColumnIndex(0))?, name)? {
+                exists = true;
+                break;
+            }
+        }
+
+        if !exists {
+            return Ok(None);
+        }
+
+        let mut schema = Vec::new();
+
+        for row in 0..self.columns.len() {
+            if !self.is_name(self.columns.string(row, ColumnIndex(0))?, name)? {
+                continue;
+            }
+
+            let (Some(number), Some(column), Some(bits)) = (
+                self.columns.int(row, ColumnIndex(1))?,
+                self.columns.string(row, ColumnIndex(2))?,
+                self.columns.int(row, ColumnIndex(3))?,
+            ) else {
+                return Err(invalid("bad column in a table").into());
+            };
+
+            if schema.len() >= usize::from(u8::MAX) {
+                return Err(invalid("too many columns in a table").into());
+            }
+
+            schema.push((number, column, CellType::from_bits(bits)?));
+        }
+
+        schema.sort_by_key(|(number, ..)| *number);
+
+        if !schema
+            .iter()
+            .map(|(number, ..)| *number)
+            .eq(1..=schema.len() as i32)
+        {
+            return Err(invalid("bad column numbers in a table").into());
+        }
+
+        let schema = schema
+            .into_iter()
+            .map(|(_, name, ty)| Ok((self.strings.get(name)?, ty)))
+            .collect::<Result<Vec<_>, Error>>()?;
+
+        // A table without rows has no stream.
+        let data = file
+            .read_stream(&streamname::encode(name, true), budget)
+            .with_context(|| Message::ReadingTable { name })?
+            .unwrap_or_default();
+
+        let rows = Rows::new(data, schema, self.strings.long_refs())
+            .with_context(|| Message::ReadingTable { name })?;
+        Ok(Some(rows))
     }
 }
 

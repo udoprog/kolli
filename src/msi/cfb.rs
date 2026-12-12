@@ -1,8 +1,15 @@
 //! Minimal MS-CFB v3 (Compound File Binary) writer supporting regular streams,
-//! mini-streams (< 4096 bytes), FAT, DIFAT chaining, and a balanced RB-tree directory.
+//! mini-streams (< 4096 bytes), FAT, DIFAT chaining, and a balanced RB-tree directory,
+//! and a reader of v3 and v4 files.
 
 use std::cmp::Ordering;
-use std::io::{self, Write};
+use std::collections::BTreeMap;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+
+use crate::Error;
+use crate::error::{Context, Message};
+
+use super::invalid;
 
 const CFB_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 const SECTOR_SIZE: usize = 512;
@@ -335,4 +342,633 @@ fn write_dir_entry(out: &mut Vec<u8>, node: &DirNode) {
     out.extend_from_slice(&node.start_sector.to_le_bytes()); // 116..120
     out.extend_from_slice(&node.size.to_le_bytes()); // 120..128
     debug_assert_eq!(out.len() - start, 128);
+}
+
+/// Upper limit of the entries held of the FAT and of the mini FAT.
+const MAX_FAT_ENTRIES: usize = 16 * 1024 * 1024;
+/// Upper limit of the sectors held of the directory, in bytes.
+const MAX_DIRECTORY_SIZE: usize = 16 * 1024 * 1024;
+
+struct Entry {
+    start: u32,
+    size: u64,
+}
+
+/// Reader of the streams in the root storage of a compound file.
+pub(crate) struct CompoundFile<R> {
+    input: R,
+    sector_size: usize,
+    fat: Vec<u32>,
+    mini_fat: Vec<u32>,
+    /// The sectors of the mini stream, in order.
+    mini_sectors: Vec<u32>,
+    mini_size: u64,
+    streams: BTreeMap<String, Entry>,
+}
+
+impl<R> CompoundFile<R>
+where
+    R: Read + Seek,
+{
+    pub(crate) fn new(mut input: R) -> Result<Self, Error> {
+        let len = input
+            .seek(SeekFrom::End(0))
+            .context(Message::ReadingPackage)?;
+        input
+            .seek(SeekFrom::Start(0))
+            .context(Message::ReadingPackage)?;
+
+        let mut header = [0u8; SECTOR_SIZE];
+        input
+            .read_exact(&mut header)
+            .context(Message::ReadingPackage)?;
+
+        if !header.starts_with(&CFB_MAGIC) {
+            return Err(invalid("not a compound file").into());
+        }
+
+        let sector_size = match (u16_at(&header, 26)?, u16_at(&header, 30)?) {
+            (3, 9) => 512usize,
+            (4, 12) => 4096,
+            _ => return Err(invalid("unsupported compound file version").into()),
+        };
+
+        if u16_at(&header, 28)? != 0xFFFE
+            || u16_at(&header, 32)? != 6
+            || u32_at(&header, 56)? as usize != MINI_STREAM_CUTOFF
+        {
+            return Err(invalid("unsupported compound file layout").into());
+        }
+
+        let sectors = usize::try_from(len.div_ceil(sector_size as u64).saturating_sub(1))
+            .context(Message::MetadataTooLarge)?;
+
+        if sectors > MAX_FAT_ENTRIES {
+            return Err(Message::MetadataTooLarge.into());
+        }
+
+        let mut this = Self {
+            input,
+            sector_size,
+            fat: Vec::new(),
+            mini_fat: Vec::new(),
+            mini_sectors: Vec::new(),
+            mini_size: 0,
+            streams: BTreeMap::new(),
+        };
+
+        this.read_fat(&header, sectors)?;
+
+        let directory = chain(&this.fat, u32_at(&header, 48)?)?;
+        let directory = this.read_sectors(&directory, MAX_DIRECTORY_SIZE)?;
+
+        if u32_at(&header, 64)? != 0 {
+            let mini_fat = chain(&this.fat, u32_at(&header, 60)?)?;
+            let mini_fat = this.read_sectors(&mini_fat, MAX_FAT_ENTRIES * 4)?;
+            this.mini_fat = u32s(&mini_fat).collect();
+        }
+
+        this.read_directory(&directory)?;
+        Ok(this)
+    }
+
+    fn read_fat(&mut self, header: &[u8], sectors: usize) -> Result<(), Error> {
+        let mut ids = header
+            .get(76..)
+            .map(|b| u32s(b).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let mut next = u32_at(header, 68)?;
+        let mut visited = 0usize;
+
+        loop {
+            for id in ids.drain(..) {
+                // Entries past the end of the file are never used.
+                if self.fat.len() >= sectors {
+                    self.fat.truncate(sectors);
+                    return Ok(());
+                }
+
+                if id != FREESECT {
+                    let sector = self.read_sector(id)?;
+                    self.fat.extend(u32s(&sector));
+                }
+            }
+
+            if next == ENDOFCHAIN || next == FREESECT {
+                self.fat.truncate(sectors);
+                return Ok(());
+            }
+
+            visited = visited.saturating_add(1);
+
+            if visited > sectors {
+                return Err(invalid("cycle in the DIFAT").into());
+            }
+
+            let sector = self.read_sector(next)?;
+            ids.extend(u32s(&sector));
+            next = ids.pop().unwrap_or(ENDOFCHAIN);
+        }
+    }
+
+    fn read_directory(&mut self, directory: &[u8]) -> Result<(), Error> {
+        let entries = directory.as_chunks::<128>().0;
+        let root = entries
+            .first()
+            .filter(|e| e.get(66) == Some(&5))
+            .context(invalid("missing root directory entry"))?;
+
+        self.mini_size = self.entry_size(root)?;
+
+        if self.mini_size > 0 {
+            self.mini_sectors = chain(&self.fat, u32_at(root, 116)?)?;
+        }
+
+        // Only the siblings below the root are followed, since nested storages
+        // may use the same stream names.
+        let mut visited = vec![false; entries.len()];
+        let mut pending = vec![u32_at(root, 76)?];
+
+        while let Some(id) = pending.pop() {
+            if id == NOSTREAM {
+                continue;
+            }
+
+            let (Some(entry), Some(visited)) =
+                (entries.get(id as usize), visited.get_mut(id as usize))
+            else {
+                return Err(invalid("directory entry out of bounds").into());
+            };
+
+            if std::mem::replace(visited, true) {
+                return Err(invalid("cycle in the directory").into());
+            }
+
+            pending.push(u32_at(entry, 68)?);
+            pending.push(u32_at(entry, 72)?);
+
+            if entry.get(66) != Some(&2) {
+                continue;
+            }
+
+            let name = usize::from(u16_at(entry, 64)?)
+                .checked_sub(2)
+                .filter(|len| *len <= 62)
+                .and_then(|len| entry.get(..len))
+                .context(invalid("bad directory entry name"))?;
+            let name = name
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| u16::from_le_bytes(*b));
+            let name = char::decode_utf16(name)
+                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect::<String>();
+
+            let start = u32_at(entry, 116)?;
+            let size = self.entry_size(entry)?;
+            self.streams.entry(name).or_insert(Entry { start, size });
+        }
+
+        Ok(())
+    }
+
+    fn entry_size(&self, entry: &[u8]) -> Result<u64, Error> {
+        let low = u64::from(u32_at(entry, 120)?);
+
+        // Version 3 files may have garbage in the upper half.
+        if self.sector_size == SECTOR_SIZE {
+            return Ok(low);
+        }
+
+        Ok(low | u64::from(u32_at(entry, 124)?) << 32)
+    }
+
+    fn sector_offset(&self, id: u32) -> u64 {
+        (u64::from(id) + 1) * self.sector_size as u64
+    }
+
+    fn read_sector(&mut self, id: u32) -> Result<Vec<u8>, Error> {
+        let offset = self.sector_offset(id);
+        let mut sector = vec![0; self.sector_size];
+        self.input
+            .seek(SeekFrom::Start(offset))
+            .context(Message::ReadingPackage)?;
+        self.input
+            .read_exact(&mut sector)
+            .context(Message::ReadingPackage)?;
+        Ok(sector)
+    }
+
+    fn read_sectors(&mut self, ids: &[u32], limit: usize) -> Result<Vec<u8>, Error> {
+        if ids.len().saturating_mul(self.sector_size) > limit {
+            return Err(Message::MetadataTooLarge.into());
+        }
+
+        let mut out = Vec::new();
+
+        for id in ids {
+            out.extend(self.read_sector(*id)?);
+        }
+
+        Ok(out)
+    }
+
+    /// Open the stream with the given encoded name.
+    pub(crate) fn stream(&mut self, name: &str) -> Result<Option<StreamReader<'_, R>>, Error> {
+        let Some(&Entry { start, size }) = self.streams.get(name) else {
+            return Ok(None);
+        };
+
+        let mini = size < MINI_STREAM_CUTOFF as u64;
+
+        if size > 0 {
+            let (fat, unit) = if mini {
+                (&self.mini_fat, MINI_SECTOR_SIZE)
+            } else {
+                (&self.fat, self.sector_size)
+            };
+
+            if (chain_len(fat, start)? as u64) < size.div_ceil(unit as u64) {
+                return Err(invalid("stream is shorter than its size").into());
+            }
+        }
+
+        Ok(Some(StreamReader {
+            file: self,
+            mini,
+            sector: start,
+            offset: 0,
+            remaining: size,
+        }))
+    }
+
+    /// Read a whole stream, taking its size from `budget`.
+    pub(crate) fn read_stream(
+        &mut self,
+        name: &str,
+        budget: &mut u64,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let Some(mut stream) = self.stream(name)? else {
+            return Ok(None);
+        };
+
+        *budget = budget
+            .checked_sub(stream.remaining)
+            .context(Message::MetadataTooLarge)?;
+
+        let mut out = Vec::new();
+        stream
+            .read_to_end(&mut out)
+            .context(Message::ReadingPackage)?;
+        Ok(Some(out))
+    }
+}
+
+/// Reader of a single stream, whose chain was checked when it was opened.
+pub(crate) struct StreamReader<'a, R> {
+    file: &'a mut CompoundFile<R>,
+    mini: bool,
+    sector: u32,
+    /// Offset in `sector`, which is its size once all of it is read.
+    offset: usize,
+    remaining: u64,
+}
+
+impl<R> Read for StreamReader<'_, R>
+where
+    R: Read + Seek,
+{
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let want = usize::try_from(self.remaining).map_or(buf.len(), |n| n.min(buf.len()));
+
+        if want == 0 {
+            return Ok(0);
+        }
+
+        let (fat, unit) = if self.mini {
+            (&self.file.mini_fat, MINI_SECTOR_SIZE)
+        } else {
+            (&self.file.fat, self.file.sector_size)
+        };
+
+        if self.offset >= unit {
+            self.sector = next_sector(fat, self.sector)
+                .map_err(io::Error::other)?
+                .ok_or(io::ErrorKind::UnexpectedEof)?;
+            self.offset = 0;
+        }
+
+        let mut available = unit - self.offset;
+
+        let position = if self.mini {
+            let position = u64::from(self.sector) * unit as u64 + self.offset as u64;
+
+            if position >= self.file.mini_size {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+
+            let size = self.file.sector_size as u64;
+            let sector = usize::try_from(position / size)
+                .ok()
+                .and_then(|index| self.file.mini_sectors.get(index))
+                .ok_or(io::ErrorKind::UnexpectedEof)?;
+            self.file.sector_offset(*sector) + position % size
+        } else {
+            // Read adjacent sectors at once.
+            let mut last = self.sector;
+
+            while available < want
+                && let Ok(Some(next)) = next_sector(fat, last)
+                && last.checked_add(1) == Some(next)
+            {
+                last = next;
+                available = available.saturating_add(unit);
+            }
+
+            self.file.sector_offset(self.sector) + self.offset as u64
+        };
+
+        let buf = buf
+            .get_mut(..want.min(available))
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        self.file.input.seek(SeekFrom::Start(position))?;
+        let n = self.file.input.read(buf)?;
+
+        let Some(end) = n.checked_sub(1).map(|n| self.offset.saturating_add(n)) else {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        };
+
+        self.sector = self.sector.saturating_add((end / unit) as u32);
+        self.offset = end % unit + 1;
+        self.remaining = self.remaining.saturating_sub(n as u64);
+        Ok(n)
+    }
+}
+
+fn next_sector(fat: &[u32], id: u32) -> Result<Option<u32>, Error> {
+    match fat.get(id as usize) {
+        Some(&ENDOFCHAIN) => Ok(None),
+        Some(&next) if next <= MAXREGSECT => Ok(Some(next)),
+        _ => Err(invalid("bad sector in a chain").into()),
+    }
+}
+
+/// Call `f` with each sector of a chain. One longer than the table has a cycle.
+fn walk_chain(fat: &[u32], start: u32, mut f: impl FnMut(u32)) -> Result<(), Error> {
+    let mut next = (start != ENDOFCHAIN).then_some(start);
+
+    for _ in 0..=fat.len() {
+        let Some(id) = next else {
+            return Ok(());
+        };
+
+        next = next_sector(fat, id)?;
+        f(id);
+    }
+
+    Err(invalid("cycle in a sector chain").into())
+}
+
+fn chain(fat: &[u32], start: u32) -> Result<Vec<u32>, Error> {
+    let mut out = Vec::new();
+    walk_chain(fat, start, |id| out.push(id))?;
+    Ok(out)
+}
+
+fn chain_len(fat: &[u32], start: u32) -> Result<usize, Error> {
+    let mut len = 0usize;
+    walk_chain(fat, start, |_| len = len.saturating_add(1))?;
+    Ok(len)
+}
+
+fn u32s(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
+}
+
+pub(crate) fn u16_at(bytes: &[u8], offset: usize) -> Result<u16, Error> {
+    bytes
+        .get(offset..)
+        .and_then(|b| b.first_chunk())
+        .map(|b| u16::from_le_bytes(*b))
+        .context(invalid("unexpected end of data"))
+}
+
+pub(crate) fn u32_at(bytes: &[u8], offset: usize) -> Result<u32, Error> {
+    bytes
+        .get(offset..)
+        .and_then(|b| b.first_chunk())
+        .map(|b| u32::from_le_bytes(*b))
+        .context(invalid("unexpected end of data"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|n| (n / 7 + n / 512) as u8).collect()
+    }
+
+    fn write(streams: &[(&str, &[u8])]) -> Vec<u8> {
+        let streams = streams.iter().map(|(name, data)| Stream {
+            name: (*name).to_owned(),
+            data: data.to_vec(),
+        });
+        let mut out = Vec::new();
+        write_cfb(&mut out, INSTALLER_CLSID, streams.collect()).unwrap();
+        out
+    }
+
+    fn read(file: &[u8], name: &str) -> Result<Option<Vec<u8>>, Error> {
+        CompoundFile::new(Cursor::new(file))?.read_stream(name, &mut u64::MAX.clone())
+    }
+
+    fn put(file: &mut [u8], offset: usize, value: u32) {
+        file[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// A version 4 file with a regular and a mini stream.
+    fn version_4(big: &[u8], small: &[u8]) -> Vec<u8> {
+        const SIZE: usize = 4096;
+        let big_sectors = big.len().div_ceil(SIZE);
+
+        // FAT, directory, mini FAT, mini stream and then the regular stream.
+        let mut file = vec![0; SIZE * (5 + big_sectors)];
+        file[..8].copy_from_slice(&CFB_MAGIC);
+        put(&mut file, 24, 0x0004_003e);
+        put(&mut file, 28, 0x000c_fffe);
+        put(&mut file, 32, 6);
+        put(&mut file, 40, 1);
+        put(&mut file, 44, 1);
+        put(&mut file, 48, 1);
+        put(&mut file, 56, MINI_STREAM_CUTOFF as u32);
+        put(&mut file, 60, 2);
+        put(&mut file, 64, 1);
+        put(&mut file, 68, ENDOFCHAIN);
+        file[76..512].fill(0xff);
+        put(&mut file, 76, 0);
+
+        file[SIZE..SIZE * 2].fill(0xff);
+        put(&mut file, SIZE, FATSECT);
+        for sector in 1..4 + big_sectors {
+            let last = sector < 4 || sector == 3 + big_sectors;
+            let next = if last { ENDOFCHAIN } else { sector as u32 + 1 };
+            put(&mut file, SIZE + sector * 4, next);
+        }
+
+        let mini_sectors = small.len().div_ceil(MINI_SECTOR_SIZE);
+        file[SIZE * 3..SIZE * 4].fill(0xff);
+        for sector in 0..mini_sectors {
+            let last = sector + 1 == mini_sectors;
+            let next = if last { ENDOFCHAIN } else { sector as u32 + 1 };
+            put(&mut file, SIZE * 3 + sector * 4, next);
+        }
+
+        let node = |name: &str, obj_type, right, child, start_sector, size| DirNode {
+            name_utf16: name.encode_utf16().collect(),
+            obj_type,
+            color: 1,
+            left: NOSTREAM,
+            right,
+            child,
+            clsid: [0; 16],
+            start_sector,
+            size,
+        };
+        let mini_size = (mini_sectors * MINI_SECTOR_SIZE) as u64;
+        let mut directory = Vec::new();
+        for node in [
+            node("Root Entry", 5, NOSTREAM, 1, 3, mini_size),
+            node("big", 2, 2, NOSTREAM, 4, big.len() as u64),
+            node("small", 2, NOSTREAM, NOSTREAM, 0, small.len() as u64),
+        ] {
+            write_dir_entry(&mut directory, &node);
+        }
+        file[SIZE * 2..SIZE * 2 + directory.len()].copy_from_slice(&directory);
+
+        file[SIZE * 4..SIZE * 4 + small.len()].copy_from_slice(small);
+        file[SIZE * 5..SIZE * 5 + big.len()].copy_from_slice(big);
+        file
+    }
+
+    #[test]
+    fn stream_sizes() {
+        for len in [0, 1, 63, 64, 65, 512, 4095, 4096, 4097, 70_000] {
+            let data = pattern(len);
+            let file = write(&[("a", &pattern(100)), ("data", &data), ("z", b"last")]);
+            assert_eq!(read(&file, "data").unwrap().unwrap(), data, "{len}");
+            assert_eq!(read(&file, "z").unwrap().unwrap(), b"last");
+            assert!(read(&file, "missing").unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn difat_sectors() {
+        // The header only has room for the FAT of about 7 MB.
+        let data = pattern(16 * 1024 * 1024);
+        let file = write(&[("data", &data)]);
+        assert_ne!(u32_at(&file, 72).unwrap(), 0);
+        assert!(read(&file, "data").unwrap().unwrap() == data);
+
+        // Make the last DIFAT sector follow itself.
+        let mut file = file;
+        let next = file.len() - 4;
+        let last = (file.len() / SECTOR_SIZE - 2) as u32;
+        put(&mut file, next, last);
+        let start = next + 4 - SECTOR_SIZE;
+        file[start..next].fill(0xff);
+        assert!(read(&file, "data").is_err());
+    }
+
+    #[test]
+    fn version_4_sectors() {
+        for (big, small) in [(4096, 1), (20_000, 4095)] {
+            let (big, small) = (pattern(big), pattern(small));
+            let file = version_4(&big, &small);
+            assert_eq!(read(&file, "big").unwrap().unwrap(), big);
+            assert_eq!(read(&file, "small").unwrap().unwrap(), small);
+        }
+    }
+
+    #[test]
+    fn reads_in_parts() {
+        for len in [4000, 70_000] {
+            let data = pattern(len);
+            let file = write(&[("data", &data)]);
+            let mut file = CompoundFile::new(Cursor::new(file)).unwrap();
+
+            for size in [1, 63, 64, 100, 512, 5000] {
+                let mut stream = file.stream("data").unwrap().unwrap();
+                let mut part = vec![0; size];
+                let mut out = Vec::new();
+
+                loop {
+                    match stream.read(&mut part).unwrap() {
+                        0 => break,
+                        n => out.extend_from_slice(&part[..n]),
+                    }
+                }
+
+                assert!(out == data, "{len} in parts of {size}");
+            }
+
+            // Dropping a partly read stream does not affect the next one.
+            let mut part = [0; 10];
+            file.stream("data")
+                .unwrap()
+                .unwrap()
+                .read_exact(&mut part)
+                .unwrap();
+            file.stream("data")
+                .unwrap()
+                .unwrap()
+                .read_exact(&mut part)
+                .unwrap();
+            assert_eq!(part, data[..10]);
+        }
+    }
+
+    #[test]
+    fn cyclic_chains() {
+        let file = write(&[("data", &pattern(70_000))]);
+        let fat = (u32_at(&file, 76).unwrap() as usize + 1) * SECTOR_SIZE;
+
+        // The stream starts in the first sector.
+        let mut cyclic = file.clone();
+        put(&mut cyclic, fat + 20 * 4, 3);
+        assert!(read(&cyclic, "data").is_err());
+
+        let directory = u32_at(&file, 48).unwrap();
+        let mut cyclic = file.clone();
+        put(&mut cyclic, fat + directory as usize * 4, directory);
+        assert!(read(&cyclic, "data").is_err());
+
+        // A chain which ends before the size of its stream.
+        let mut short = file.clone();
+        put(&mut short, fat + 20 * 4, ENDOFCHAIN);
+        assert!(read(&short, "data").is_err());
+
+        let file = write(&[("data", &pattern(1000))]);
+        let fat = (u32_at(&file, 60).unwrap() as usize + 1) * SECTOR_SIZE;
+        let mut cyclic = file.clone();
+        put(&mut cyclic, fat + 4, 0);
+        assert!(read(&cyclic, "data").is_err());
+    }
+
+    #[test]
+    fn cyclic_directory() {
+        let mut file = write(&[("a", b"1"), ("b", b"2"), ("c", b"3")]);
+        let directory = (u32_at(&file, 48).unwrap() as usize + 1) * SECTOR_SIZE;
+        let child = u32_at(&file, directory + 76).unwrap();
+        let left = u32_at(&file, directory + child as usize * 128 + 68).unwrap();
+        put(&mut file, directory + left as usize * 128 + 68, child);
+        assert!(read(&file, "a").is_err());
+    }
 }

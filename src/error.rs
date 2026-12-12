@@ -176,7 +176,7 @@ pub(crate) enum Message {
     BuildingDataArchive,
     #[cfg(feature = "deb")]
     TimestampBeforeEpoch,
-    #[cfg(any(feature = "deb", feature = "msix"))]
+    #[cfg(any(feature = "deb", feature = "msi", feature = "msix"))]
     ReadingPackage,
     #[cfg(feature = "deb")]
     ReadingControl,
@@ -188,7 +188,7 @@ pub(crate) enum Message {
     Truncated,
     #[cfg(feature = "deb")]
     ChecksumMismatch,
-    #[cfg(feature = "deb")]
+    #[cfg(any(feature = "deb", feature = "msi"))]
     InvalidPackage {
         reason: &'static str,
     },
@@ -235,6 +235,18 @@ pub(crate) enum Message {
     FinishingZip,
     #[cfg(feature = "msix")]
     ZipTooLarge,
+    #[cfg(feature = "msi")]
+    MetadataTooLarge,
+    #[cfg(feature = "msi")]
+    ReadingSummary,
+    #[cfg(feature = "msi")]
+    ReadingTable {
+        name: &'static str,
+    },
+    #[cfg(feature = "msi")]
+    UnsupportedCodePage {
+        code_page: u32,
+    },
     #[cfg(feature = "msix")]
     ReadingManifest,
     #[cfg(feature = "msix")]
@@ -306,7 +318,7 @@ impl fmt::Display for Message {
             Self::TimestampBeforeEpoch => {
                 write!(f, "modification time is before the UNIX epoch")
             }
-            #[cfg(any(feature = "deb", feature = "msix"))]
+            #[cfg(any(feature = "deb", feature = "msi", feature = "msix"))]
             Self::ReadingPackage => write!(f, "reading package"),
             #[cfg(feature = "deb")]
             Self::ReadingControl => write!(f, "reading control archive"),
@@ -318,7 +330,7 @@ impl fmt::Display for Message {
             Self::Truncated => write!(f, "package is truncated"),
             #[cfg(feature = "deb")]
             Self::ChecksumMismatch => write!(f, "checksum mismatch"),
-            #[cfg(feature = "deb")]
+            #[cfg(any(feature = "deb", feature = "msi"))]
             Self::InvalidPackage { reason } => write!(f, "invalid package: {reason}"),
             #[cfg(feature = "deb")]
             Self::InvalidControl { reason } => write!(f, "invalid control file: {reason}"),
@@ -350,6 +362,16 @@ impl fmt::Display for Message {
             Self::FinishingZip => write!(f, "finishing MSIX archive"),
             #[cfg(feature = "msix")]
             Self::ZipTooLarge => write!(f, "MSIX archive exceeds 4 GiB ZIP32 limit"),
+            #[cfg(feature = "msi")]
+            Self::MetadataTooLarge => write!(f, "package metadata is too large"),
+            #[cfg(feature = "msi")]
+            Self::ReadingSummary => write!(f, "reading summary information"),
+            #[cfg(feature = "msi")]
+            Self::ReadingTable { name } => write!(f, "reading table `{name}`"),
+            #[cfg(feature = "msi")]
+            Self::UnsupportedCodePage { code_page } => {
+                write!(f, "text in unsupported code page {code_page}")
+            }
             #[cfg(feature = "msix")]
             Self::ReadingManifest => write!(f, "reading AppxManifest.xml"),
             #[cfg(feature = "msix")]

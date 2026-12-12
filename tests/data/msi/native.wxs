@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="{6F2A1C0E-58B4-4D0C-9B1E-0A7C3D5E9F11}" Name="Hello Native" Version="1.2.3"
+           Manufacturer="Café Örebro" Language="1033" Codepage="1252"
+           UpgradeCode="{B3C0A9D4-7E21-4F6B-8C55-1D2E3F405162}">
+    <Package InstallerVersion="200" Compressed="yes"
+             Description="Hello Native" Comments="A package for testing" Manufacturer="Café Örebro" />
+    <Media Id="1" Cabinet="files.cab" EmbedCab="yes" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="Hello Native">
+          <Component Id="Readme" Guid="{0B1B5E0A-2C53-4D8E-A0F6-5B7A0C1D2E31}" Win64="yes">
+            <File Id="readme.txt" Name="readme.txt" Source="readme.txt" KeyPath="yes" />
+          </Component>
+          <Directory Id="DataDir" Name="long data directory">
+            <Component Id="Numbers" Guid="{0B1B5E0A-2C53-4D8E-A0F6-5B7A0C1D2E32}" Win64="yes">
+              <File Id="numbers.txt" Name="numbers.txt" Source="numbers.txt" KeyPath="yes" />
+              <File Id="cafe.txt" Name="café menu.txt" Source="cafe.txt" />
+            </Component>
+            <Component Id="Config" Guid="{0B1B5E0A-2C53-4D8E-A0F6-5B7A0C1D2E33}" Win64="yes">
+              <File Id="hello.toml" Name="hello-config.toml" Source="hello.toml" KeyPath="yes" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Main" Level="1">
+      <ComponentRef Id="Readme" />
+      <ComponentRef Id="Numbers" />
+      <ComponentRef Id="Config" />
+    </Feature>
+  </Product>
+</Wix>

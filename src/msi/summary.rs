@@ -1,8 +1,13 @@
-//! OLE `\u{5}SummaryInformation` property set writer (adapted from `rust-msi`).
+//! OLE `\u{5}SummaryInformation` property set writer and reader (adapted from `rust-msi`).
 
 use std::collections::BTreeMap;
 
-use super::stringpool::{CODEPAGE_WINDOWS_1252, encode_cp1252};
+use crate::Error;
+use crate::error::Context;
+
+use super::cfb::{u16_at, u32_at};
+use super::invalid;
+use super::stringpool::{CODEPAGE_WINDOWS_1252, decode_string, encode_cp1252};
 
 /// FMTID_SummaryInformation (`F29F85E0-4FF9-1068-AB91-08002B27B3D9`, mixed-endian).
 const FMTID: [u8; 16] = *b"\xe0\x85\x9f\xf2\xf9\x4f\x68\x10\xab\x91\x08\x00\x2b\x27\xb3\xd9";
@@ -141,5 +146,68 @@ impl SummaryInfo {
         }
 
         out
+    }
+}
+
+/// The properties of the summary information which are exposed by the reader.
+pub(crate) struct Summary {
+    pub(crate) comments: Option<String>,
+    pub(crate) template: Option<String>,
+}
+
+impl Summary {
+    pub(crate) fn decode(data: &[u8]) -> Result<Self, Error> {
+        if u16_at(data, 0)? != 0xfffe || data.get(28..44) != Some(&FMTID[..]) {
+            return Err(invalid("bad summary information").into());
+        }
+
+        let section = data
+            .get(u32_at(data, 44)? as usize..)
+            .context(invalid("bad summary information"))?;
+        let count = u32_at(section, 4)? as usize;
+        let directory = section.get(8..).unwrap_or_default().as_chunks::<8>().0;
+
+        if directory.len() < count {
+            return Err(invalid("bad summary information").into());
+        }
+
+        let find = |pid: u32| -> Result<Option<&[u8]>, Error> {
+            for entry in directory.iter().take(count) {
+                if u32_at(entry, 0)? == pid {
+                    let value = section.get(u32_at(entry, 4)? as usize..);
+                    return Ok(Some(value.context(invalid("bad summary information"))?));
+                }
+            }
+
+            Ok(None)
+        };
+
+        let code_page = match find(PID_CODEPAGE)? {
+            Some(value) if u32_at(value, 0)? == 2 => u32::from(u16_at(value, 4)?),
+            _ => 0,
+        };
+
+        let string = |pid: u32| -> Result<Option<String>, Error> {
+            let Some(value) = find(pid)? else {
+                return Ok(None);
+            };
+
+            if u32_at(value, 0)? != 30 {
+                return Err(invalid("bad summary information").into());
+            }
+
+            let len = u32_at(value, 4)? as usize;
+            let bytes = value
+                .get(8..)
+                .and_then(|value| value.get(..len))
+                .context(invalid("bad summary information"))?;
+            let bytes = bytes.split(|b| *b == 0).next().unwrap_or_default();
+            Ok(Some(decode_string(code_page, bytes)?))
+        };
+
+        Ok(Self {
+            comments: string(PID_COMMENTS)?,
+            template: string(PID_TEMPLATE)?,
+        })
     }
 }
