@@ -209,6 +209,9 @@ impl Builder {
     }
 
     /// Build and write the MSIX package to the given writer.
+    ///
+    /// Payload paths which only differ in ASCII case are duplicates, and no
+    /// segment of a path may end in `.`.
     pub fn write_to<O>(self, mut out: O) -> Result<(), Error>
     where
         O: Write,
@@ -245,6 +248,8 @@ impl Builder {
         // Validate and collect payload files.
         let mut payload: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         let mut binaries: Vec<String> = Vec::new();
+        // Part names are compared ignoring ASCII case.
+        let mut names: BTreeSet<String> = BTreeSet::new();
 
         for file in self.files {
             let norm = file.path.normalize();
@@ -256,6 +261,13 @@ impl Builder {
                 }
                 .into());
             }
+            if raw.split('/').any(|segment| segment.ends_with('.')) {
+                return Err(Message::InvalidDestinationPath {
+                    path: raw.to_owned(),
+                    reason: "path segment ends with `.`",
+                }
+                .into());
+            }
             if is_reserved_path(raw) {
                 return Err(Message::InvalidDestinationPath {
                     path: raw.to_owned(),
@@ -263,28 +275,30 @@ impl Builder {
                 }
                 .into());
             }
-            if payload.insert(raw.to_owned(), file.contents).is_some() {
+            if !names.insert(raw.to_ascii_lowercase()) {
                 return Err(Message::InvalidDestinationPath {
                     path: raw.to_owned(),
                     reason: "duplicate file entry",
                 }
                 .into());
             }
+            payload.insert(raw.to_owned(), file.contents);
             if file.is_binary {
                 binaries.push(raw.to_owned());
             }
         }
 
         // Supply minimal valid PNG assets if the caller did not include them.
-        payload
-            .entry(STORE_LOGO_PATH.to_owned())
-            .or_insert_with(|| png::solid_rgba(50, 50, [0x2B, 0x57, 0x9A, 0xFF]));
-        payload
-            .entry(SQUARE_44_LOGO_PATH.to_owned())
-            .or_insert_with(|| png::solid_rgba(44, 44, [0x2B, 0x57, 0x9A, 0xFF]));
-        payload
-            .entry(SQUARE_150_LOGO_PATH.to_owned())
-            .or_insert_with(|| png::solid_rgba(150, 150, [0x2B, 0x57, 0x9A, 0xFF]));
+        for (path, size) in [
+            (STORE_LOGO_PATH, 50),
+            (SQUARE_44_LOGO_PATH, 44),
+            (SQUARE_150_LOGO_PATH, 150),
+        ] {
+            if !names.contains(&path.to_ascii_lowercase()) {
+                let png = png::solid_rgba(size, size, [0x2B, 0x57, 0x9A, 0xFF]);
+                payload.insert(path.to_owned(), png);
+            }
+        }
 
         let manifest_xml = build_manifest_xml(
             &self.name,
@@ -795,7 +809,6 @@ mod tests {
             "share/.hidden",
             "dir.d/README",
             "no ext/räk [1] \"&\" <2>",
-            "trailing.",
         ] {
             builder.insert_file(path);
         }
@@ -856,7 +869,6 @@ mod tests {
             "/bin/tool",
             "/dir.d/README",
             "/no%20ext/r%C3%A4k%20%5B1%5D%20\"%26\"%20<2>",
-            "/trailing.",
         ] {
             assert_eq!(
                 overrides.get(part).map(String::as_str),
@@ -867,6 +879,82 @@ mod tests {
 
         assert!(defaults.contains("gitignore"));
         assert!(defaults.contains("hidden"));
+    }
+
+    #[test]
+    fn rejects_paths_differing_only_in_case() {
+        for (first, second) in [
+            ("LICENSE", "license"),
+            ("share/Doc/a.txt", "share/doc/A.TXT"),
+        ] {
+            let mut builder = Builder::new("hello", Architecture::X64);
+            builder.insert_file(first);
+            builder.insert_binary(second);
+
+            let error = builder.write_to(Vec::new()).unwrap_err();
+            assert!(
+                matches!(
+                    error.message(),
+                    Message::InvalidDestinationPath { path, .. } if path == second
+                ),
+                "{first}, {second}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_segments_ending_with_a_dot() {
+        for path in ["trailing.", "dir./file", "a/.../b"] {
+            let mut builder = Builder::new("hello", Architecture::X64);
+            builder.insert_file(path);
+
+            let error = builder.write_to(Vec::new()).unwrap_err();
+            assert!(
+                matches!(error.message(), Message::InvalidDestinationPath { .. }),
+                "{path}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_assets_are_replaced_ignoring_case() {
+        let paths = [
+            "assets/storelogo.png",
+            "ASSETS/SQUARE44X44LOGO.PNG",
+            "Assets/square150x150logo.PNG",
+        ];
+
+        let mut builder = Builder::new("hello", Architecture::X64);
+
+        for path in paths {
+            builder.insert_file(path).contents(path.into());
+        }
+
+        let mut bytes = Vec::new();
+        builder.write_to(&mut bytes).unwrap();
+
+        let mut archive = ::zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+
+        for path in paths {
+            let mut contents = String::new();
+            archive
+                .by_name(path)
+                .unwrap()
+                .read_to_string(&mut contents)
+                .unwrap();
+            assert_eq!(contents, path);
+        }
+
+        let assets = archive
+            .file_names()
+            .filter(|name| {
+                name.as_ref()
+                    .unwrap()
+                    .to_ascii_lowercase()
+                    .starts_with("assets/")
+            })
+            .count();
+        assert_eq!(assets, paths.len());
     }
 
     #[test]
