@@ -36,6 +36,10 @@ impl Format {
     /// any zip archive is taken for an MSIX package. Whether it has a manifest
     /// is checked once it's opened.
     ///
+    /// That includes MSIX bundles, which hold several packages and can't be
+    /// opened as one. With the `msix` feature, `msix::is_bundle` tells whether
+    /// an input is a bundle.
+    ///
     /// # Examples
     ///
     /// ```

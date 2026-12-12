@@ -9,10 +9,38 @@ use quick_xml::name::{Namespace, ResolveResult};
 use crate::Error;
 use crate::error::{Context, Message};
 
+/// What the manifest is called in errors.
+const FILE: &str = "AppxManifest.xml";
+
 const NAMESPACE: &str = "http://schemas.microsoft.com/appx/manifest/foundation/windows10";
 
-fn invalid(reason: &'static str) -> Message {
-    Message::InvalidManifest { reason }
+/// What is wrong with a manifest, which [`read`] turns into an error naming the
+/// file.
+pub(super) enum Problem {
+    Invalid(&'static str),
+    Xml(quick_xml::Error),
+}
+
+impl From<quick_xml::Error> for Problem {
+    fn from(error: quick_xml::Error) -> Self {
+        Self::Xml(error)
+    }
+}
+
+/// What [`read`] hands the elements of a manifest to.
+pub(super) trait Document {
+    type Element: Copy;
+
+    /// An element was opened inside of `parent`, or is the root if there is
+    /// none.
+    fn element(
+        &mut self,
+        parent: Option<Self::Element>,
+        namespace: Option<&str>,
+        start: &BytesStart<'_>,
+    ) -> Result<Self::Element, Problem>;
+
+    fn text(&mut self, _element: Option<Self::Element>, _text: &str) {}
 }
 
 /// A package which another package depends on.
@@ -103,19 +131,24 @@ struct Parser {
     families: Vec<TargetDeviceFamily>,
 }
 
-impl Parser {
+impl Document for Parser {
+    type Element = Element;
+
     fn element(
         &mut self,
         parent: Option<Element>,
-        foundation: bool,
+        namespace: Option<&str>,
         start: &BytesStart<'_>,
-    ) -> Result<Element, Error> {
+    ) -> Result<Element, Problem> {
+        let foundation = namespace == Some(NAMESPACE);
         let name = start.local_name();
         let name = name.as_ref();
 
         let Some(parent) = parent else {
             if self.package || !foundation || name != "Package" {
-                return Err(invalid("expected a single Windows 10 `Package` root element").into());
+                return Err(Problem::Invalid(
+                    "expected a single Windows 10 `Package` root element",
+                ));
             }
 
             self.package = true;
@@ -129,7 +162,7 @@ impl Parser {
         Ok(match (parent, name) {
             (Element::Package, "Identity") => {
                 if self.identity.is_some() {
-                    return Err(invalid("more than one `Identity`").into());
+                    return Err(Problem::Invalid("more than one `Identity`"));
                 }
 
                 self.identity = Some(Identity {
@@ -178,7 +211,7 @@ impl Parser {
         })
     }
 
-    fn text(&mut self, element: Option<&Element>, text: &str) {
+    fn text(&mut self, element: Option<Element>, text: &str) {
         let out = match element {
             Some(Element::DisplayName) => &mut self.display_name,
             Some(Element::PublisherDisplayName) => &mut self.publisher_display_name,
@@ -193,56 +226,13 @@ impl Parser {
 }
 
 pub(super) fn parse(data: &[u8]) -> Result<Manifest, Error> {
-    let xml = decode(data)?;
-    let mut reader = NsReader::from_str(&xml);
     let mut parser = Parser::default();
-    let mut stack = Vec::new();
+    read(data, FILE, &mut parser)?;
 
-    loop {
-        let (namespace, event) = reader
-            .read_resolved_event()
-            .context(Message::ReadingManifest)?;
-        let foundation = matches!(namespace, ResolveResult::Bound(Namespace(NAMESPACE)));
-
-        match event {
-            Event::Start(start) => {
-                let element = parser.element(stack.last().copied(), foundation, &start)?;
-                stack.push(element);
-            }
-            Event::Empty(start) => {
-                parser.element(stack.last().copied(), foundation, &start)?;
-            }
-            Event::End(..) => {
-                stack.pop();
-            }
-            Event::Text(text) => parser.text(stack.last(), &text.xml10_content()),
-            Event::CData(text) => parser.text(stack.last(), &text.xml10_content()),
-            Event::GeneralRef(reference) => {
-                let character = reference
-                    .resolve_char_ref()
-                    .context(Message::ReadingManifest)?;
-
-                if let Some(character) = character {
-                    parser.text(stack.last(), character.encode_utf8(&mut [0; 4]));
-                } else if let Some(text) = resolve_predefined_entity(&reference) {
-                    parser.text(stack.last(), text);
-                } else {
-                    return Err(invalid("reference to an unknown entity").into());
-                }
-            }
-            Event::DocType(..) => {
-                return Err(invalid("document type definitions are not supported").into());
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-    }
-
-    if !stack.is_empty() {
-        return Err(invalid("unexpected end of document").into());
-    }
-
-    let identity = parser.identity.context(invalid("missing `Identity`"))?;
+    let identity = parser.identity.context(Message::InvalidManifest {
+        file: FILE,
+        reason: "missing `Identity`",
+    })?;
 
     Ok(Manifest {
         identity,
@@ -254,30 +244,98 @@ pub(super) fn parse(data: &[u8]) -> Result<Manifest, Error> {
     })
 }
 
+/// Read the manifest `data`, where `file` is its name in errors.
+pub(super) fn read<D>(data: &[u8], file: &'static str, document: &mut D) -> Result<(), Error>
+where
+    D: Document,
+{
+    match walk(data, document) {
+        Ok(()) => Ok(()),
+        Err(Problem::Invalid(reason)) => Err(Message::InvalidManifest { file, reason }.into()),
+        Err(Problem::Xml(error)) => Err(error).context(Message::ReadingManifest { file }),
+    }
+}
+
+fn walk<D>(data: &[u8], document: &mut D) -> Result<(), Problem>
+where
+    D: Document,
+{
+    let xml = decode(data)?;
+    let mut reader = NsReader::from_str(&xml);
+    let mut stack = Vec::new();
+
+    loop {
+        let (namespace, event) = reader.read_resolved_event()?;
+
+        let namespace = match namespace {
+            ResolveResult::Bound(Namespace(namespace)) => Some(namespace),
+            _ => None,
+        };
+
+        let parent = stack.last().copied();
+
+        match event {
+            Event::Start(start) => {
+                stack.push(document.element(parent, namespace, &start)?);
+            }
+            Event::Empty(start) => {
+                document.element(parent, namespace, &start)?;
+            }
+            Event::End(..) => {
+                stack.pop();
+            }
+            Event::Text(text) => document.text(parent, &text.xml10_content()),
+            Event::CData(text) => document.text(parent, &text.xml10_content()),
+            Event::GeneralRef(reference) => {
+                if let Some(character) = reference.resolve_char_ref()? {
+                    document.text(parent, character.encode_utf8(&mut [0; 4]));
+                } else if let Some(text) = resolve_predefined_entity(&reference) {
+                    document.text(parent, text);
+                } else {
+                    return Err(Problem::Invalid("reference to an unknown entity"));
+                }
+            }
+            Event::DocType(..) => {
+                return Err(Problem::Invalid(
+                    "document type definitions are not supported",
+                ));
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    if !stack.is_empty() {
+        return Err(Problem::Invalid("unexpected end of document"));
+    }
+
+    Ok(())
+}
+
 /// The value of the unprefixed attribute `name`.
-fn attribute(start: &BytesStart<'_>, name: &str) -> Result<Option<String>, Error> {
+pub(super) fn attribute(start: &BytesStart<'_>, name: &str) -> Result<Option<String>, Problem> {
     let Some(attribute) = start
         .try_get_attribute(name)
-        .map_err(quick_xml::Error::from)
-        .context(Message::ReadingManifest)?
+        .map_err(quick_xml::Error::from)?
     else {
         return Ok(None);
     };
 
-    let value = attribute
-        .normalized_value(XmlVersion::Implicit1_0)
-        .context(Message::ReadingManifest)?;
-
+    let value = attribute.normalized_value(XmlVersion::Implicit1_0)?;
     Ok(Some(value.into_owned()))
 }
 
-fn required(start: &BytesStart<'_>, name: &str, reason: &'static str) -> Result<String, Error> {
-    attribute(start, name)?.context(invalid(reason))
+pub(super) fn required(
+    start: &BytesStart<'_>,
+    name: &str,
+    reason: &'static str,
+) -> Result<String, Problem> {
+    attribute(start, name)?.ok_or(Problem::Invalid(reason))
 }
 
 /// Decode a document which is UTF-8 or, if it starts with a byte order mark
 /// saying so, UTF-16.
-fn decode(data: &[u8]) -> Result<Cow<'_, str>, Error> {
+fn decode(data: &[u8]) -> Result<Cow<'_, str>, Problem> {
     let text = match data {
         [0xff, 0xfe, rest @ ..] => return decode_utf16(rest, u16::from_le_bytes).map(Cow::Owned),
         [0xfe, 0xff, rest @ ..] => return decode_utf16(rest, u16::from_be_bytes).map(Cow::Owned),
@@ -288,14 +346,14 @@ fn decode(data: &[u8]) -> Result<Cow<'_, str>, Error> {
     str::from_utf8(text)
         .ok()
         .map(Cow::Borrowed)
-        .context(invalid("not valid UTF-8"))
+        .ok_or(Problem::Invalid("not valid UTF-8"))
 }
 
-fn decode_utf16(data: &[u8], unit: fn([u8; 2]) -> u16) -> Result<String, Error> {
+fn decode_utf16(data: &[u8], unit: fn([u8; 2]) -> u16) -> Result<String, Problem> {
     let (units, rest) = data.as_chunks::<2>();
 
     rest.is_empty()
         .then(|| char::decode_utf16(units.iter().copied().map(unit)))
         .and_then(|chars| chars.collect::<Result<String, _>>().ok())
-        .context(invalid("not valid UTF-16"))
+        .ok_or(Problem::Invalid("not valid UTF-16"))
 }

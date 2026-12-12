@@ -31,7 +31,7 @@
 //!
 //! * `deb` for Debian packages, see [`deb`].
 //! * `msi` for Windows Installer packages, see [`msi`].
-//! * `msix` for Windows MSIX packages, see [`msix`].
+//! * `msix` for Windows MSIX packages and reading bundles of them, see [`msix`].
 //! * `rpm` for RPM packages, see [`rpm`].
 //!
 //! <br>

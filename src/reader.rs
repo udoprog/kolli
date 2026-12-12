@@ -45,6 +45,9 @@ macro_rules! each {
 /// reading them is an error. The reader in [`msi`][crate::msi] can be given such
 /// cabinets.
 ///
+/// MSIX bundles are not opened, since which of the packages in one to use is up
+/// to the caller. The [`msix`][crate::msix] module has a reader for them.
+///
 /// # Examples
 ///
 /// ```

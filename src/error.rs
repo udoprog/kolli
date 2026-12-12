@@ -178,14 +178,35 @@ pub(crate) enum Message {
     #[message("text in unsupported code page {code_page}")]
     UnsupportedCodePage { code_page: u32 },
     #[cfg(feature = "msix")]
-    #[message("reading AppxManifest.xml")]
-    ReadingManifest,
+    #[message("reading {file}")]
+    ReadingManifest { file: &'static str },
     #[cfg(feature = "msix")]
-    #[message("invalid AppxManifest.xml: {reason}")]
-    InvalidManifest { reason: &'static str },
+    #[message("invalid {file}: {reason}")]
+    InvalidManifest {
+        file: &'static str,
+        reason: &'static str,
+    },
     #[cfg(feature = "msix")]
-    #[message("MSIX bundles are not supported")]
+    #[message("this is an MSIX bundle, which is opened with `msix::BundleReader`")]
     UnsupportedBundle,
+    #[cfg(feature = "msix")]
+    #[message("not an MSIX bundle")]
+    NotBundle,
+    #[cfg(feature = "msix")]
+    #[message("invalid MSIX bundle: {reason}")]
+    InvalidBundle { reason: &'static str },
+    #[cfg(feature = "msix")]
+    #[message("invalid package `{path}` in bundle: {reason}")]
+    InvalidBundlePackage { path: String, reason: &'static str },
+    #[cfg(feature = "msix")]
+    #[message("cannot open package `{path}` in bundle: {reason}")]
+    UnsupportedBundlePackage { path: String, reason: &'static str },
+    #[cfg(feature = "msix")]
+    #[message("opening package `{path}` in bundle")]
+    OpeningBundlePackage { path: String },
+    #[cfg(feature = "msix")]
+    #[message("no package with index {index} in bundle")]
+    MissingBundlePackage { index: usize },
     #[cfg(feature = "msix")]
     #[message("zip central directory is too large")]
     DirectoryTooLarge,

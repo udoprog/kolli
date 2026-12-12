@@ -9,8 +9,8 @@ use super::manifest::{self, Manifest, PackageDependency, TargetDeviceFamily};
 use crate::Error;
 use crate::error::{Context, Message};
 
-const MANIFEST: &str = "AppxManifest.xml";
-const BUNDLE_MANIFEST: &str = "AppxMetadata/AppxBundleManifest.xml";
+pub(super) const MANIFEST: &str = "AppxManifest.xml";
+pub(super) const BUNDLE_MANIFEST: &str = "AppxMetadata/AppxBundleManifest.xml";
 
 /// Largest manifest which is read, after decompression.
 const MAX_MANIFEST_SIZE: u64 = 4 * 1024 * 1024;
@@ -23,8 +23,10 @@ const MAX_DIRECTORY_SIZE: u64 = 32 * 1024 * 1024;
 ///
 /// Neither the block map nor the signature of the package is verified, so
 /// nothing read from it can be trusted to be what its publisher packaged.
-/// Bundles (`.msixbundle`) are not supported, and neither are packages with a
-/// Windows 8 manifest.
+/// Packages with a Windows 8 manifest are not supported.
+///
+/// A bundle (`.msixbundle` or `.appxbundle`) is an error here. Those hold several
+/// packages, which are opened with [`BundleReader`][super::BundleReader].
 ///
 /// # Examples
 ///
@@ -63,46 +65,28 @@ where
 {
     /// Open a package and parse its `AppxManifest.xml`.
     pub fn new(input: R) -> Result<Self, Error> {
-        let budget = Arc::new(AtomicU64::new(MAX_DIRECTORY_SIZE));
+        Self::open(input)?.context(Message::UnsupportedBundle)
+    }
 
-        let mut archive = ZipArchive::new(Source {
-            inner: input,
-            budget: budget.clone(),
-        })
-        .context(Message::ReadingPackage)?;
-
-        budget.store(u64::MAX, Ordering::Relaxed);
+    /// Open a package, or give `None` if it's a bundle.
+    pub(super) fn open(input: R) -> Result<Option<Self>, Error> {
+        let mut archive = open_archive(input)?;
 
         let Some(index) = archive.index_for_name(MANIFEST) else {
-            if archive.index_for_name(BUNDLE_MANIFEST).is_some() {
-                return Err(Message::UnsupportedBundle.into());
+            if is_bundle_archive(&archive) {
+                return Ok(None);
             }
 
             return Err(Message::InvalidManifest {
+                file: MANIFEST,
                 reason: "missing from the package",
             }
             .into());
         };
 
-        let mut data = Vec::new();
-
-        archive
-            .by_index(index)
-            .context(Message::ReadingManifest)?
-            .take(MAX_MANIFEST_SIZE + 1)
-            .read_to_end(&mut data)
-            .context(Message::ReadingManifest)?;
-
-        if data.len() as u64 > MAX_MANIFEST_SIZE {
-            return Err(Message::InvalidManifest {
-                reason: "larger than 4 MiB",
-            }
-            .into());
-        }
-
+        let data = read_manifest(&mut archive, index, MANIFEST)?;
         let manifest = manifest::parse(&data)?;
-
-        Ok(Self { archive, manifest })
+        Ok(Some(Self { archive, manifest }))
     }
 
     /// The identity name of the package.
@@ -163,6 +147,61 @@ where
             index: 0,
         })
     }
+}
+
+/// Open a zip archive, with a limit on the size of its central directory.
+pub(super) fn open_archive<R>(input: R) -> Result<ZipArchive<Source<R>>, Error>
+where
+    R: Read + Seek,
+{
+    let budget = Arc::new(AtomicU64::new(MAX_DIRECTORY_SIZE));
+
+    let archive = ZipArchive::new(Source {
+        inner: input,
+        budget: budget.clone(),
+    })
+    .context(Message::ReadingPackage)?;
+
+    budget.store(u64::MAX, Ordering::Relaxed);
+    Ok(archive)
+}
+
+/// Anything with the manifest of a package is taken for one, so that an archive
+/// is never both.
+pub(super) fn is_bundle_archive<R>(archive: &ZipArchive<Source<R>>) -> bool
+where
+    R: Read + Seek,
+{
+    archive.index_for_name(MANIFEST).is_none() && archive.index_for_name(BUNDLE_MANIFEST).is_some()
+}
+
+/// Read the manifest at `index`, where `file` is its name in errors.
+pub(super) fn read_manifest<R>(
+    archive: &mut ZipArchive<Source<R>>,
+    index: usize,
+    file: &'static str,
+) -> Result<Vec<u8>, Error>
+where
+    R: Read + Seek,
+{
+    let mut data = Vec::new();
+
+    archive
+        .by_index(index)
+        .context(Message::ReadingManifest { file })?
+        .take(MAX_MANIFEST_SIZE + 1)
+        .read_to_end(&mut data)
+        .context(Message::ReadingManifest { file })?;
+
+    if data.len() as u64 > MAX_MANIFEST_SIZE {
+        return Err(Message::InvalidManifest {
+            file,
+            reason: "larger than 4 MiB",
+        }
+        .into());
+    }
+
+    Ok(data)
 }
 
 /// The files of a package, see [`Reader::files`].
@@ -366,7 +405,7 @@ fn malformed(kind: io::ErrorKind, message: Message) -> io::Error {
 
 /// The input of a [`Reader`], which fails once more than its budget of bytes
 /// has been read.
-struct Source<R> {
+pub(super) struct Source<R> {
     inner: R,
     budget: Arc<AtomicU64>,
 }
@@ -408,7 +447,7 @@ where
 ///
 /// A `%` which isn't followed by two hex digits is kept, as is the whole name
 /// if decoding it doesn't result in UTF-8.
-fn part_path(name: &str) -> String {
+pub(super) fn part_path(name: &str) -> String {
     let mut decoded = Vec::with_capacity(name.len());
     let mut rest = name.as_bytes();
 
@@ -439,7 +478,7 @@ fn part_path(name: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::io::{Cursor, Write};
 
     use relative_path::RelativePath;
@@ -869,7 +908,7 @@ mod tests {
             assert!(
                 matches!(
                     error.message(),
-                    Message::InvalidManifest { .. } | Message::ReadingManifest
+                    Message::InvalidManifest { .. } | Message::ReadingManifest { .. }
                 ),
                 "{error:?}"
             );
@@ -910,7 +949,7 @@ mod tests {
 
     /// Call `f` with every truncation of `data` and with changes to each of its
     /// bytes.
-    fn corrupt(data: &[u8], f: impl Fn(&[u8])) {
+    pub(in crate::msix) fn corrupt(data: &[u8], f: impl Fn(&[u8])) {
         for len in 0..data.len() {
             f(&data[..len]);
         }
