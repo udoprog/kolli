@@ -8,6 +8,7 @@ use super::tags::{Span, Tags, invalid, skip_signature};
 use crate::decompress::{Compression, Decoder};
 use crate::error::{Context, Error, Message};
 use crate::path::relative;
+use crate::reader::DEFAULT_MEMORY_LIMIT;
 
 const REQUIRES: DependencyTags = DependencyTags {
     names: RPMTAG_REQUIRENAME,
@@ -80,6 +81,7 @@ where
     /// The input after the header, until the files are asked for.
     input: Option<R>,
     data: Option<Data<R>>,
+    memory_limit: u64,
 }
 
 struct Data<R>
@@ -98,7 +100,19 @@ where
     R: Read,
 {
     /// Open a package and read its metadata.
-    pub fn new(mut input: R) -> Result<Self, Error> {
+    pub fn new(input: R) -> Result<Self, Error> {
+        Self::with_memory_limit(input, DEFAULT_MEMORY_LIMIT)
+    }
+
+    /// Open a package with a limit on the memory used to decompress it.
+    ///
+    /// The limit is in bytes, where [`new`][Self::new] uses 128 MiB. Packages
+    /// which need more give an error when reading the files. Some large packages
+    /// are compressed in a way which needs 257 MiB.
+    ///
+    /// For xz this is all the memory used by the decoder, and for zstd the size
+    /// of the window. Nothing else is limited by it.
+    pub fn with_memory_limit(mut input: R, memory_limit: u64) -> Result<Self, Error> {
         let mut magic = [0; 4];
         input
             .read_exact(&mut magic)
@@ -150,6 +164,7 @@ where
             epoch,
             input: Some(input),
             data: None,
+            memory_limit,
         })
     }
 
@@ -235,7 +250,7 @@ where
     pub fn files(&mut self) -> Result<Files<'_, R>, Error> {
         if let Some(input) = self.input.take() {
             let files = FileList::new(&self.tags)?;
-            let input = open_payload(&self.tags, input)?;
+            let input = open_payload(&self.tags, input, self.memory_limit)?;
             let payload = Payload::new(input, &files);
             self.data = Some(Data { files, payload });
         }
@@ -250,7 +265,7 @@ where
     }
 }
 
-fn open_payload<R>(tags: &Tags, mut input: R) -> Result<Input<R>, Error>
+fn open_payload<R>(tags: &Tags, mut input: R, memory_limit: u64) -> Result<Input<R>, Error>
 where
     R: Read,
 {
@@ -286,7 +301,7 @@ where
         }
     };
 
-    Decoder::new(Cursor::new(start).chain(input), compression)
+    Decoder::new(Cursor::new(start).chain(input), compression, memory_limit)
 }
 
 /// The files of a package, see [`Reader::files`].
@@ -504,6 +519,7 @@ pub(super) mod tests {
     use super::super::cpio::{EntryBuilder, write_stripped_cpio, write_trailer};
     use super::super::header::{Header, IndexData, IndexEntry, Lead};
     use super::*;
+    use crate::decompress::tests::{LARGE_MEMORY_LIMIT, large_xz, large_zstd};
     use crate::rpm::{Builder, Relation};
 
     const COMPRESSORS: [&str; 4] = ["", "gzip", "xz", "zstd"];
@@ -520,7 +536,10 @@ pub(super) mod tests {
     }
 
     fn read_files(input: impl Read) -> Result<Vec<ReadFile>, Error> {
-        let mut reader = Reader::new(input)?;
+        read_all(Reader::new(input)?)
+    }
+
+    fn read_all(mut reader: Reader<impl Read>) -> Result<Vec<ReadFile>, Error> {
         let mut files = reader.files()?;
         let mut out = Vec::new();
 
@@ -942,6 +961,26 @@ echo ghost > %{buildroot}/var/ghost
             assert_eq!(files[1].flags, FileFlags::CONFIG);
             assert_eq!(files[4].mtime, u64::from(u32::MAX));
             assert_eq!(files[4].owner, (None, None));
+        }
+    }
+
+    #[test]
+    fn memory_limit_can_be_raised() {
+        let expected = read_files(&sample("", false)[..]).unwrap();
+
+        for (compressor, compress) in [
+            ("xz", large_xz as fn(&[u8]) -> Vec<u8>),
+            ("zstd", large_zstd),
+        ] {
+            let mut tags = file_tags();
+            tags.push((RPMTAG_PAYLOADCOMPRESSOR, string(compressor)));
+            let input = package(&tags, &compress(&archive(&CONTENTS, false)));
+
+            assert!(Reader::new(&input[..]).is_ok());
+            assert!(read_files(&input[..]).is_err());
+
+            let reader = Reader::with_memory_limit(&input[..], LARGE_MEMORY_LIMIT).unwrap();
+            assert_eq!(read_all(reader).unwrap(), expected);
         }
     }
 

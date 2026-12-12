@@ -6,6 +6,7 @@ use super::entries::{Entries, Entry, EntryKind};
 use crate::decompress::{Compression, Decoder, skip, truncated};
 use crate::error::{Context, Error, Message};
 use crate::path::relative;
+use crate::reader::DEFAULT_MEMORY_LIMIT;
 
 /// Limit of the control file.
 const MAX_CONTROL_SIZE: u64 = 4 * 1024 * 1024;
@@ -55,6 +56,7 @@ where
     /// The input after the control member, until the files are asked for.
     input: Option<R>,
     data: Option<Data<R>>,
+    memory_limit: u64,
 }
 
 type Data<R> = Entries<Decoder<Member<R>>>;
@@ -64,7 +66,19 @@ where
     R: Read,
 {
     /// Open a package and read its metadata.
-    pub fn new(mut input: R) -> Result<Self, Error> {
+    pub fn new(input: R) -> Result<Self, Error> {
+        Self::with_memory_limit(input, DEFAULT_MEMORY_LIMIT)
+    }
+
+    /// Open a package with a limit on the memory used to decompress it.
+    ///
+    /// The limit is in bytes, where [`new`][Self::new] uses 128 MiB. Packages
+    /// which need more give an error, either here or when reading the files.
+    /// Some large packages are compressed in a way which needs 257 MiB.
+    ///
+    /// For xz this is all the memory used by the decoder, and for zstd the size
+    /// of the window. Nothing else is limited by it.
+    pub fn with_memory_limit(mut input: R, memory_limit: u64) -> Result<Self, Error> {
         let mut magic = [0; 8];
         input
             .read_exact(&mut magic)
@@ -77,7 +91,7 @@ where
         read_version(&mut input)?;
 
         let (mut member, compression) = open_tar(&mut input, "control.tar")?;
-        let decoder = Decoder::new(&mut member, compression)?;
+        let decoder = Decoder::new(&mut member, compression, memory_limit)?;
         let control = read_control(decoder).context(Message::ReadingControl)?;
         member.finish()?;
 
@@ -85,6 +99,7 @@ where
             control,
             input: Some(input),
             data: None,
+            memory_limit,
         })
     }
 
@@ -132,7 +147,8 @@ where
         if let Some(mut input) = self.input.take() {
             let (header, compression) = find_tar(&mut input, "data.tar")?;
             let member = Member::new(input, header.size);
-            self.data = Some(Entries::new(Decoder::new(member, compression)?));
+            let decoder = Decoder::new(member, compression, self.memory_limit)?;
+            self.data = Some(Entries::new(decoder));
         }
 
         match &mut self.data {
@@ -501,6 +517,7 @@ pub(super) mod tests {
 
     use super::{FileKind, Reader};
     use crate::deb::{Architecture, Builder, Relation};
+    use crate::decompress::tests::{LARGE_MEMORY_LIMIT, large_xz, large_zstd};
     use crate::error::{Context, Error, Message};
 
     const CONTROL: &str = "Package: hello\nVersion: 1.0\nArchitecture: all\n";
@@ -518,7 +535,10 @@ pub(super) mod tests {
     }
 
     fn read_files(input: impl Read) -> Result<Vec<ReadFile>, Error> {
-        let mut reader = Reader::new(input)?;
+        read_all(Reader::new(input)?)
+    }
+
+    fn read_all(mut reader: Reader<impl Read>) -> Result<Vec<ReadFile>, Error> {
         let mut files = reader.files()?;
         let mut out = Vec::new();
 
@@ -833,6 +853,36 @@ pub(super) mod tests {
         let files = read_files(&package(&data, "")[..]).unwrap();
         assert_eq!(files[0].path, path);
         assert_eq!(files[0].kind, format!("Symlink {{ target: {path:?} }}"));
+    }
+
+    #[test]
+    fn memory_limit_can_be_raised() {
+        let expected = read_files(&package(&data_tar(), "")[..]).unwrap();
+        let (control, data) = (control_tar(), data_tar());
+
+        for (extension, compress) in [
+            ("xz", large_xz as fn(&[u8]) -> Vec<u8>),
+            ("zst", large_zstd),
+        ] {
+            let package = |control: &[u8], control_extension: &str| {
+                archive(&[
+                    ("debian-binary", b"2.0\n"),
+                    (&format!("control.tar{control_extension}"), control),
+                    (&format!("data.tar.{extension}"), &compress(&data)),
+                ])
+            };
+
+            let input = package(&control, "");
+            assert!(Reader::new(&input[..]).is_ok());
+            assert!(read_files(&input[..]).is_err());
+            let reader = Reader::with_memory_limit(&input[..], LARGE_MEMORY_LIMIT).unwrap();
+            assert_eq!(read_all(reader).unwrap(), expected);
+
+            let input = package(&compress(&control), &format!(".{extension}"));
+            assert!(Reader::new(&input[..]).is_err());
+            let reader = Reader::with_memory_limit(&input[..], LARGE_MEMORY_LIMIT).unwrap();
+            assert_eq!(read_all(reader).unwrap(), expected);
+        }
     }
 
     #[test]

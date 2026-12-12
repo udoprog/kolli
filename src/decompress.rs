@@ -10,12 +10,6 @@ use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 
 use crate::error::{Context, Error, Message};
 
-/// What `xz` documents as needed to decompress the output of `xz -9`.
-const XZ_MEMORY_LIMIT: u64 = 65 * 1024 * 1024;
-
-/// The largest window `zstd` itself accepts by default. `zstd -19` uses 8 MiB.
-const ZSTD_WINDOW_LIMIT: u64 = 128 * 1024 * 1024;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Compression {
     None,
@@ -49,7 +43,12 @@ impl<R> Decoder<R>
 where
     R: Read,
 {
-    pub(crate) fn new(input: R, compression: Compression) -> Result<Self, Error> {
+    /// The memory limit is for the whole decoder of xz, and the window of zstd.
+    pub(crate) fn new(
+        input: R,
+        compression: Compression,
+        memory_limit: u64,
+    ) -> Result<Self, Error> {
         let input = Input {
             input,
             error: None,
@@ -60,12 +59,12 @@ where
             Compression::None => Inner::None(BufReader::new(input)),
             Compression::Gzip => Inner::Gzip(Box::new(MultiGzDecoder::new(input))),
             Compression::Xz => {
-                let stream = Stream::new_stream_decoder(XZ_MEMORY_LIMIT, CONCATENATED)
+                let stream = Stream::new_stream_decoder(memory_limit, CONCATENATED)
                     .map_err(io::Error::from)
                     .context(Message::Decompressing)?;
                 Inner::Xz(XzDecoder::new_stream(input, stream))
             }
-            Compression::Zstd => Inner::Zstd(Box::new(ZstdDecoder::new(input))),
+            Compression::Zstd => Inner::Zstd(Box::new(ZstdDecoder::new(input, memory_limit))),
         };
 
         Ok(Self { inner })
@@ -148,6 +147,7 @@ where
 /// Decodes every frame of the input, where `ruzstd` only decodes one.
 struct ZstdDecoder<R> {
     input: BufReader<R>,
+    window_limit: u64,
     frame: Option<FrameDecoder>,
     failed: bool,
 }
@@ -156,9 +156,10 @@ impl<R> ZstdDecoder<R>
 where
     R: Read,
 {
-    fn new(input: R) -> Self {
+    fn new(input: R, window_limit: u64) -> Self {
         Self {
             input: BufReader::new(input),
+            window_limit,
             frame: None,
             failed: false,
         }
@@ -201,7 +202,7 @@ where
         // A reused decoder allocates the whole window up front, while a new one
         // grows it as data is decoded.
         let mut frame = FrameDecoder::new();
-        frame.set_max_window_size(ZSTD_WINDOW_LIMIT);
+        frame.set_max_window_size(self.window_limit);
 
         match frame.init(&mut self.input) {
             Ok(()) => Ok(Some(frame)),
@@ -256,17 +257,56 @@ pub(crate) fn truncated() -> io::Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::{Read, Write};
 
     use liblzma::stream::{Check, Filters, LzmaOptions, PRESET_EXTREME, Stream};
     use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 
     use super::{Compression, Decoder};
+    use crate::reader::DEFAULT_MEMORY_LIMIT;
+
+    /// Enough for [`large_xz`] and [`large_zstd`], which need more than the
+    /// default.
+    pub(crate) const LARGE_MEMORY_LIMIT: u64 = 257 << 20;
+
+    /// Compress with a dictionary of 256 MiB.
+    pub(crate) fn large_xz(data: &[u8]) -> Vec<u8> {
+        let mut options = LzmaOptions::new_preset(0).unwrap();
+        options.dict_size(256 << 20);
+        let mut filters = Filters::new();
+        filters.lzma2(&options);
+        let stream = Stream::new_stream_encoder(&filters, Check::Crc64).unwrap();
+        let mut e = liblzma::write::XzEncoder::new_stream(Vec::new(), stream);
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    }
+
+    /// Store in a frame with a window of 256 MiB.
+    pub(crate) fn large_zstd(data: &[u8]) -> Vec<u8> {
+        zstd_frame(18 << 3, data)
+    }
+
+    /// A window descriptor followed by a last, raw block.
+    fn zstd_frame(window: u8, data: &[u8]) -> Vec<u8> {
+        assert!(data.len() <= 128 * 1024);
+        let mut out = vec![0x28, 0xb5, 0x2f, 0xfd, 0, window];
+        out.extend_from_slice(&((data.len() as u32) << 3 | 1).to_le_bytes()[..3]);
+        out.extend_from_slice(data);
+        out
+    }
 
     fn decode(input: &[u8], compression: Compression) -> std::io::Result<Vec<u8>> {
+        decode_with(input, compression, DEFAULT_MEMORY_LIMIT)
+    }
+
+    fn decode_with(
+        input: &[u8],
+        compression: Compression,
+        memory_limit: u64,
+    ) -> std::io::Result<Vec<u8>> {
         let mut out = Vec::new();
-        Decoder::new(input, compression)
+        Decoder::new(input, compression, memory_limit)
             .unwrap()
             .read_to_end(&mut out)?;
         Ok(out)
@@ -323,30 +363,29 @@ mod tests {
     }
 
     #[test]
-    fn rejects_xz_over_the_memory_limit() {
-        let mut options = LzmaOptions::new_preset(9).unwrap();
-        options.dict_size(256 << 20);
-        let mut filters = Filters::new();
-        filters.lzma2(&options);
-        let stream = Stream::new_stream_encoder(&filters, Check::Crc64).unwrap();
-        let mut e = liblzma::write::XzEncoder::new_stream(Vec::new(), stream);
-        e.write_all(b"data").unwrap();
-        let input = e.finish().unwrap();
-
-        let mut out = Vec::new();
-        liblzma::read::XzDecoder::new(&input[..])
-            .read_to_end(&mut out)
-            .unwrap();
-        assert_eq!(out, b"data");
+    fn xz_memory_is_limited() {
+        let input = large_xz(b"data");
         assert!(decode(&input, Compression::Xz).is_err());
+
+        let out = decode_with(&input, Compression::Xz, LARGE_MEMORY_LIMIT).unwrap();
+        assert_eq!(out, b"data");
+
+        let input = xz(b"data", 6);
+        assert!(decode_with(&input, Compression::Xz, 1 << 20).is_err());
+        assert!(decode_with(&input, Compression::Xz, 0).is_err());
     }
 
     #[test]
-    fn rejects_zstd_over_the_window_limit() {
-        // A window descriptor followed by a last, raw block of one byte.
-        let frame = |window: u8| [0x28, 0xb5, 0x2f, 0xfd, 0, window, 9, 0, 0, b'x'];
-        assert_eq!(decode(&frame(17 << 3), Compression::Zstd).unwrap(), b"x");
-        assert!(decode(&frame(18 << 3), Compression::Zstd).is_err());
+    fn zstd_window_is_limited() {
+        let at_default = zstd_frame(17 << 3, b"x");
+        assert_eq!(decode(&at_default, Compression::Zstd).unwrap(), b"x");
+        assert!(decode_with(&at_default, Compression::Zstd, (128 << 20) - 1).is_err());
+
+        let input = large_zstd(b"data");
+        assert!(decode(&input, Compression::Zstd).is_err());
+
+        let out = decode_with(&input, Compression::Zstd, LARGE_MEMORY_LIMIT).unwrap();
+        assert_eq!(out, b"data");
     }
 
     #[test]

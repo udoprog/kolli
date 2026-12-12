@@ -13,6 +13,12 @@ use crate::msix;
 #[cfg(feature = "rpm")]
 use crate::rpm;
 
+/// The memory which decompressing a package may use by default.
+///
+/// `xz -9` needs 65 MiB, and 128 MiB is the largest window `zstd` itself accepts
+/// by default.
+pub(crate) const DEFAULT_MEMORY_LIMIT: u64 = 128 * 1024 * 1024;
+
 /// Run an expression on whichever format is inside.
 macro_rules! each {
     ($kind:ident, $value:expr, $inner:ident => $expr:expr) => {
@@ -99,16 +105,31 @@ where
     ///
     /// It's an error if the format is not known, or if the feature for it is
     /// not enabled.
-    pub fn new(mut input: R) -> Result<Self, Error> {
+    pub fn new(input: R) -> Result<Self, Error> {
+        Self::with_memory_limit(input, DEFAULT_MEMORY_LIMIT)
+    }
+
+    /// Open a package like [`new`][Self::new], with a limit on the memory used
+    /// to decompress it.
+    ///
+    /// The limit is in bytes, where [`new`][Self::new] uses 128 MiB. Packages
+    /// which need more give an error, either here or when reading the files.
+    /// Some large packages are compressed in a way which needs 257 MiB.
+    ///
+    /// For xz this is all the memory used by the decoder, and for zstd the size
+    /// of the window. Nothing else is limited by it, so it makes no difference
+    /// to an msi or msix.
+    #[cfg_attr(not(any(feature = "deb", feature = "rpm")), allow(unused_variables))]
+    pub fn with_memory_limit(mut input: R, memory_limit: u64) -> Result<Self, Error> {
         let inner = match Format::detect(&mut input)? {
             #[cfg(feature = "deb")]
-            Format::Deb => ReaderInner::Deb(deb::Reader::new(input)?),
+            Format::Deb => ReaderInner::Deb(deb::Reader::with_memory_limit(input, memory_limit)?),
             #[cfg(feature = "msi")]
             Format::Msi => ReaderInner::Msi(msi::Reader::new(input)?),
             #[cfg(feature = "msix")]
             Format::Msix => ReaderInner::Msix(msix::Reader::new(input)?),
             #[cfg(feature = "rpm")]
-            Format::Rpm => ReaderInner::Rpm(rpm::Reader::new(input)?),
+            Format::Rpm => ReaderInner::Rpm(rpm::Reader::with_memory_limit(input, memory_limit)?),
             #[cfg(not(feature = "deb"))]
             Format::Deb => return Err(Message::DisabledFormat { feature: "deb" }.into()),
             #[cfg(not(feature = "msi"))]
@@ -521,6 +542,28 @@ mod tests {
                     entry("d/h2", "File", b"links"),
                 ]
             );
+        }
+    }
+
+    #[cfg(any(feature = "deb", feature = "rpm"))]
+    #[test]
+    fn memory_limit_is_passed_on() {
+        let packages = [
+            #[cfg(feature = "deb")]
+            crate::deb::test_package(&[0; 1024], ".xz"),
+            #[cfg(feature = "rpm")]
+            crate::rpm::test_sample("xz", false),
+        ];
+
+        let is_read = |data: &[u8], memory_limit| {
+            Reader::with_memory_limit(Cursor::new(data), memory_limit)
+                .and_then(|mut reader| reader.files()?.next_file().map(drop))
+                .is_ok()
+        };
+
+        for data in packages {
+            assert!(is_read(&data, 16 << 20));
+            assert!(!is_read(&data, 1 << 20));
         }
     }
 
