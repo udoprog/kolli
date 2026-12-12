@@ -301,6 +301,8 @@ impl Builder {
         let mut prev_end: u64 = 0;
         let mut blockmap_entries: Vec<BlockMapEntry> = Vec::with_capacity(payload.len() + 1);
         let mut extensions: BTreeSet<String> = BTreeSet::new();
+        // Parts which no extension default can cover.
+        let mut extensionless: Vec<String> = Vec::new();
 
         let stored_opts =
             SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
@@ -345,9 +347,15 @@ impl Builder {
 
         // Write payload files first.
         for (path, data) in &payload {
-            if let Some(ext) = extension_of(&part_name(path)) {
-                extensions.insert(ext);
+            let part = part_name(path);
+
+            match extension_of(&part) {
+                Some(ext) => {
+                    extensions.insert(ext);
+                }
+                None => extensionless.push(part),
             }
+
             blockmap_entries.push(add_blockmapped(&mut zip, path, data)?);
         }
 
@@ -362,7 +370,7 @@ impl Builder {
         let blockmap_xml = build_blockmap_xml(&blockmap_entries);
         add_deflated(&mut zip, "AppxBlockMap.xml", &blockmap_xml)?;
 
-        let content_types_xml = build_content_types_xml(&extensions);
+        let content_types_xml = build_content_types_xml(&extensions, &extensionless);
         add_deflated(&mut zip, "[Content_Types].xml", &content_types_xml)?;
 
         let cursor = zip.finish().context(Message::FinishingZip)?;
@@ -656,7 +664,7 @@ fn build_blockmap_xml(entries: &[BlockMapEntry]) -> String {
     xml
 }
 
-fn build_content_types_xml(extensions: &BTreeSet<String>) -> String {
+fn build_content_types_xml(extensions: &BTreeSet<String>, extensionless: &[String]) -> String {
     let mut xml = String::new();
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     xml.push_str(
@@ -674,6 +682,12 @@ fn build_content_types_xml(extensions: &BTreeSet<String>) -> String {
             escape_attribute(ext),
         ));
     }
+    for part in extensionless {
+        xml.push_str(&format!(
+            "  <Override PartName=\"/{}\" ContentType=\"application/octet-stream\" />\n",
+            escape_attribute(part),
+        ));
+    }
     xml.push_str(
         "  <Override PartName=\"/AppxManifest.xml\" ContentType=\"application/vnd.ms-appx.manifest+xml\" />\n",
     );
@@ -688,6 +702,8 @@ fn build_content_types_xml(extensions: &BTreeSet<String>) -> String {
 mod tests {
     use std::io::{Cursor, Read};
 
+    use quick_xml::XmlVersion;
+    use quick_xml::events::Event;
     use relative_path::RelativePath;
 
     use super::*;
@@ -766,6 +782,91 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn every_part_has_a_content_type() {
+        let mut builder = Builder::new("hello", Architecture::X64);
+        builder.insert_binary("bin/tool");
+
+        for path in [
+            "LICENSE",
+            ".gitignore",
+            "share/.hidden",
+            "dir.d/README",
+            "no ext/räk [1] \"&\" <2>",
+            "trailing.",
+        ] {
+            builder.insert_file(path);
+        }
+
+        let mut bytes = Vec::new();
+        builder.write_to(&mut bytes).unwrap();
+
+        let mut archive = ::zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let mut content_types = String::new();
+        archive
+            .by_name("[Content_Types].xml")
+            .unwrap()
+            .read_to_string(&mut content_types)
+            .unwrap();
+
+        let mut xml = quick_xml::Reader::from_str(&content_types);
+        let mut defaults = BTreeSet::new();
+        let mut overrides = BTreeMap::new();
+
+        loop {
+            let element = match xml.read_event().unwrap() {
+                Event::Empty(element) => element,
+                Event::Eof => break,
+                _ => continue,
+            };
+
+            let attribute = |name: &str| {
+                element
+                    .try_get_attribute(name)
+                    .unwrap()
+                    .unwrap()
+                    .normalized_value(XmlVersion::Implicit1_0)
+                    .unwrap()
+                    .into_owned()
+            };
+
+            if element.name().as_ref() == "Default" {
+                defaults.insert(attribute("Extension"));
+            } else {
+                let previous = overrides.insert(attribute("PartName"), attribute("ContentType"));
+                assert_eq!(previous, None);
+            }
+        }
+
+        for name in archive.file_names() {
+            let name = name.unwrap();
+            if name == "[Content_Types].xml" {
+                continue;
+            }
+
+            let has_override = overrides.contains_key(&format!("/{name}"));
+            let has_default = extension_of(&name).is_some_and(|ext| defaults.contains(&ext));
+            assert!(has_override != has_default, "{name}: {content_types}");
+        }
+
+        for part in [
+            "/LICENSE",
+            "/bin/tool",
+            "/dir.d/README",
+            "/no%20ext/r%C3%A4k%20%5B1%5D%20\"%26\"%20<2>",
+            "/trailing.",
+        ] {
+            assert_eq!(
+                overrides.get(part).map(String::as_str),
+                Some("application/octet-stream"),
+                "{part}"
+            );
+        }
+
+        assert!(defaults.contains("gitignore"));
+        assert!(defaults.contains("hidden"));
     }
 
     #[test]
