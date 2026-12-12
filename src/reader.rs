@@ -35,6 +35,10 @@ macro_rules! each {
 /// for anything else, such as modes and dependencies, with
 /// [`Format::detect`] to tell which one it is.
 ///
+/// Files of an msi which are in cabinets outside of the package are listed, but
+/// reading them is an error. The reader in [`msi`][crate::msi] can be given such
+/// cabinets.
+///
 /// # Examples
 ///
 /// ```

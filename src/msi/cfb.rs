@@ -628,39 +628,11 @@ where
 
         let len = usize::try_from(available).map_or(want, |n| n.min(want));
         let buf = buf.get_mut(..len).unwrap_or_default();
-        self.input
-            .seek(SeekFrom::Start(start))
-            .map_err(ReadError::Input)?;
 
-        loop {
-            match self.input.read(buf) {
-                Ok(0) => return Err(ReadError::truncated()),
-                Ok(n) => return Ok(n),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(ReadError::Input(error)),
-            }
+        match read_input_at(&mut self.input, start, buf)? {
+            0 => Err(ReadError::truncated()),
+            n => Ok(n),
         }
-    }
-
-    /// Fill `buf` from a stream.
-    pub(crate) fn read_exact_at(
-        &mut self,
-        stream: &OpenStream,
-        mut position: u64,
-        mut buf: &mut [u8],
-    ) -> Result<(), ReadError> {
-        while !buf.is_empty() {
-            let n = self.read_at(stream, position, buf)?;
-
-            if n == 0 {
-                return Err(ReadError::truncated());
-            }
-
-            position = position.saturating_add(n as u64);
-            buf = buf.get_mut(n..).unwrap_or_default();
-        }
-
-        Ok(())
     }
 
     /// Read a whole stream, taking its size from `budget`.
@@ -684,7 +656,7 @@ where
             let n = match self.read_at(&stream, out.len() as u64, &mut part) {
                 Ok(0) => return Ok(Some(out)),
                 Ok(n) => n,
-                Err(ReadError::Input(error)) => {
+                Err(ReadError::Input(error) | ReadError::OpeningCabinet(error)) => {
                     return Err(error).context(Message::ReadingPackage);
                 }
                 Err(ReadError::Package(_, error)) => return Err(error),
@@ -702,11 +674,77 @@ pub(crate) struct OpenStream {
     size: u64,
 }
 
+/// Something of which parts can be read in any order.
+pub(crate) trait ReadAt {
+    /// Read some of it, or nothing at the end.
+    fn read_at(&mut self, position: u64, buf: &mut [u8]) -> Result<usize, ReadError>;
+
+    fn read_exact_at(&mut self, mut position: u64, mut buf: &mut [u8]) -> Result<(), ReadError> {
+        while !buf.is_empty() {
+            let n = self.read_at(position, buf)?;
+
+            if n == 0 {
+                return Err(ReadError::truncated());
+            }
+
+            position = position.saturating_add(n as u64);
+            buf = buf.get_mut(n..).unwrap_or_default();
+        }
+
+        Ok(())
+    }
+}
+
+/// A stream inside of a compound file.
+pub(crate) struct StreamInput<'a, R> {
+    pub(crate) file: &'a mut CompoundFile<R>,
+    pub(crate) stream: &'a OpenStream,
+}
+
+impl<R> ReadAt for StreamInput<'_, R>
+where
+    R: Read + Seek,
+{
+    fn read_at(&mut self, position: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
+        self.file.read_at(self.stream, position, buf)
+    }
+}
+
+/// An input which is read as it is.
+pub(crate) struct PlainInput<'a, R>(pub(crate) &'a mut R);
+
+impl<R> ReadAt for PlainInput<'_, R>
+where
+    R: Read + Seek,
+{
+    fn read_at(&mut self, position: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
+        read_input_at(self.0, position, buf)
+    }
+}
+
+fn read_input_at<R>(input: &mut R, position: u64, buf: &mut [u8]) -> Result<usize, ReadError>
+where
+    R: Read + Seek,
+{
+    input
+        .seek(SeekFrom::Start(position))
+        .map_err(ReadError::Input)?;
+
+    loop {
+        match input.read(buf) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result.map_err(ReadError::Input),
+        }
+    }
+}
+
 /// Why reading a stream failed, which keeps errors of the input apart from
 /// those of the package.
 #[derive(Debug)]
 pub(crate) enum ReadError {
     Input(io::Error),
+    /// The caller failed to open a cabinet outside of the package.
+    OpeningCabinet(io::Error),
     Package(io::ErrorKind, Error),
 }
 
@@ -936,11 +974,19 @@ mod tests {
 
             for at in [len - 100, 511, 64, 0] {
                 let mut part = [0; 100];
-                file.read_exact_at(&stream, at as u64, &mut part).unwrap();
+                let mut input = StreamInput {
+                    file: &mut file,
+                    stream: &stream,
+                };
+                input.read_exact_at(at as u64, &mut part).unwrap();
                 assert_eq!(part, data[at..at + 100]);
             }
 
-            let error = file.read_exact_at(&stream, len as u64 - 99, &mut [0; 100]);
+            let mut input = StreamInput {
+                file: &mut file,
+                stream: &stream,
+            };
+            let error = input.read_exact_at(len as u64 - 99, &mut [0; 100]);
             assert!(matches!(
                 error,
                 Err(ReadError::Package(io::ErrorKind::UnexpectedEof, _))

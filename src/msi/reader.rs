@@ -5,7 +5,7 @@ use crate::Error;
 use crate::error::{Context, Message};
 
 use super::cab::Cabinet;
-use super::cfb::{CompoundFile, ReadError};
+use super::cfb::{CompoundFile, OpenStream, PlainInput, ReadError, StreamInput};
 use super::invalid;
 use super::streamname::{self, SUMMARY_INFO_STREAM_NAME};
 use super::stringpool::{StringRef, Strings};
@@ -25,8 +25,10 @@ const ATTRIBUTE_NONCOMPRESSED: u16 = 0x2000;
 /// Text is read in the UTF-8, Windows-1252 and ASCII code pages. With any other
 /// code page, text that is not ASCII is an error.
 ///
-/// The contents of files can be read from cabinets inside of the package which
-/// are uncompressed or use MSZIP or LZX. Other files are only listed.
+/// The contents of files can be read from cabinets which are uncompressed or use
+/// MSZIP or LZX. For those outside of the package, use
+/// [`files_with_cabinets`][Reader::files_with_cabinets]. Other files are only
+/// listed.
 ///
 /// # Examples
 ///
@@ -144,13 +146,72 @@ where
     }
 
     /// The files of the package, in the order they are stored.
+    ///
+    /// Files in cabinets outside of the package are listed, but reading them is
+    /// an error.
     pub fn files(&mut self) -> Result<Files<'_, R>, Error> {
+        self.list_files(None)
+    }
+
+    /// The files of the package like [`files`][Self::files], with `open` to open
+    /// cabinets outside of it, such as `cab1.cab`.
+    ///
+    /// It is given the name of a cabinet as stored in the package, and gives
+    /// `None` if there is no such cabinet. It is called once a file in the
+    /// cabinet is read. The cabinet is then kept open until a file in another
+    /// one is read. An error from it is the [source] of the error for the file.
+    ///
+    /// Names are untrusted. They may be absolute or contain path separators and
+    /// `..`, so they must be checked before they are joined to a directory.
+    ///
+    /// [source]: std::error::Error::source
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::fs;
+    /// use std::io;
+    /// use std::path::Path;
+    ///
+    /// use kolli::msi::Reader;
+    ///
+    /// let directory = Path::new("installer");
+    ///
+    /// let mut open = |name: &str| {
+    ///     // Only open what is directly in the directory.
+    ///     if name.contains(['/', '\\', ':']) || name == ".." {
+    ///         return Ok(None);
+    ///     }
+    ///
+    ///     fs::File::open(directory.join(name)).map(Some)
+    /// };
+    ///
+    /// let mut reader = Reader::new(fs::File::open(directory.join("setup.msi"))?)?;
+    /// let mut files = reader.files_with_cabinets(&mut open)?;
+    ///
+    /// while let Some(mut file) = files.next_file()? {
+    ///     io::copy(&mut file, &mut io::sink())?;
+    /// }
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn files_with_cabinets<'a, F>(&'a mut self, open: &'a mut F) -> Result<Files<'a, R>, Error>
+    where
+        F: FnMut(&str) -> io::Result<Option<R>> + Send + Sync,
+    {
+        self.list_files(Some(open))
+    }
+
+    fn list_files<'a>(
+        &'a mut self,
+        external: Option<&'a mut OpenExternal<'a, R>>,
+    ) -> Result<Files<'a, R>, Error> {
         let list = FileList::new(&mut self.file, &self.database)?;
 
         Ok(Files {
             reader: self,
             list,
             index: 0,
+            external,
             cabinet: None,
         })
     }
@@ -386,19 +447,32 @@ fn long_name(name: &str) -> &str {
     name.split_once('|').map_or(name, |(_, long)| long)
 }
 
+/// Opens a cabinet outside of the package.
+///
+/// This is only ever borrowed. If [`Files`] owned it, then dropping that would
+/// count as a use of the reader, which could not be used again before that.
+type OpenExternal<'a, R> = dyn FnMut(&str) -> io::Result<Option<R>> + Send + Sync + 'a;
+
 /// The files of a package, see [`Reader::files`].
 pub struct Files<'a, R> {
     reader: &'a mut Reader<R>,
     list: Option<FileList>,
     index: usize,
+    external: Option<&'a mut OpenExternal<'a, R>>,
     /// The cabinet last read from.
-    cabinet: Option<OpenCabinet>,
+    cabinet: Option<OpenCabinet<R>>,
 }
 
-struct OpenCabinet {
+struct OpenCabinet<R> {
     /// As listed for the file.
     name: String,
+    source: CabinetSource<R>,
     cabinet: Cabinet,
+}
+
+enum CabinetSource<R> {
+    Embedded(OpenStream),
+    External(R),
 }
 
 impl<R> Files<'_, R> {
@@ -443,6 +517,10 @@ impl<R> Files<'_, R> {
             },
             position: 0,
             input: file,
+            external: match &mut self.external {
+                Some(external) => Some(&mut **external),
+                None => None,
+            },
             open: &mut self.cabinet,
         }))
     }
@@ -451,9 +529,10 @@ impl<R> Files<'_, R> {
 /// A file in a package, whose contents are read through [`Read`].
 ///
 /// The contents may be uncompressed or use MSZIP or LZX. Files which are not in
-/// a cabinet inside of the package, are split between several cabinets or use
-/// Quantum compression cannot be read, which fails with an [`io::Error`] of the
-/// kind
+/// a cabinet, are split between several cabinets or use Quantum compression
+/// cannot be read, and neither can those in a cabinet outside of the package
+/// which was not opened through [`Reader::files_with_cabinets`]. This fails with
+/// an [`io::Error`] of the kind
 /// [`Unsupported`][io::ErrorKind::Unsupported]. For a malformed package it is
 /// [`InvalidData`][io::ErrorKind::InvalidData] or
 /// [`UnexpectedEof`][io::ErrorKind::UnexpectedEof]. All of these wrap an
@@ -469,7 +548,8 @@ pub struct File<'a, R> {
     key: &'a [u8],
     position: u64,
     input: &'a mut CompoundFile<R>,
-    open: &'a mut Option<OpenCabinet>,
+    external: Option<&'a mut OpenExternal<'a, R>>,
+    open: &'a mut Option<OpenCabinet<R>>,
 }
 
 impl<R> File<'_, R> {
@@ -525,27 +605,47 @@ where
 
         let open = match self.open.take() {
             Some(open) if open.name == name => open,
-            _ => {
-                let Some(stream) = name.strip_prefix('#') else {
-                    let name = name.to_owned();
-                    return Err(ReadError::unsupported(Message::ExternalCabinet { name }));
-                };
+            _ => match name.strip_prefix('#') {
+                Some(stream) => {
+                    let stream = self
+                        .input
+                        .stream(&streamname::encode(stream, false))?
+                        .with_context(|| Message::MissingCabinet {
+                            name: name.to_owned(),
+                        })?;
 
-                let stream = self
-                    .input
-                    .stream(&streamname::encode(stream, false))?
-                    .with_context(|| Message::MissingCabinet {
+                    OpenCabinet {
                         name: name.to_owned(),
-                    })?;
-
-                OpenCabinet {
-                    name: name.to_owned(),
-                    cabinet: Cabinet::new(self.input, stream)?,
+                        cabinet: Cabinet::new(&mut StreamInput {
+                            file: self.input,
+                            stream: &stream,
+                        })?,
+                        source: CabinetSource::Embedded(stream),
+                    }
                 }
-            }
+                None => {
+                    let input = match &mut self.external {
+                        Some(open) => open(name).map_err(ReadError::OpeningCabinet)?,
+                        None => None,
+                    };
+
+                    let Some(mut input) = input else {
+                        let name = name.to_owned();
+                        return Err(ReadError::unsupported(Message::ExternalCabinet { name }));
+                    };
+
+                    OpenCabinet {
+                        name: name.to_owned(),
+                        cabinet: Cabinet::new(&mut PlainInput(&mut input))?,
+                        source: CabinetSource::External(input),
+                    }
+                }
+            },
         };
 
-        let cabinet = &mut self.open.insert(open).cabinet;
+        let OpenCabinet {
+            source, cabinet, ..
+        } = self.open.insert(open);
         let entry = cabinet
             .entry(self.key)
             .context(invalid("file is missing from its cabinet"))?;
@@ -554,7 +654,16 @@ where
             return Err(invalid("file has another size in its cabinet").into());
         }
 
-        let n = cabinet.read_at(self.input, entry, self.position, buf)?;
+        let n = match source {
+            CabinetSource::Embedded(stream) => {
+                let file = &mut *self.input;
+                cabinet.read_at(&mut StreamInput { file, stream }, entry, self.position, buf)?
+            }
+            CabinetSource::External(input) => {
+                cabinet.read_at(&mut PlainInput(input), entry, self.position, buf)?
+            }
+        };
+
         self.position = self.position.saturating_add(n as u64);
         Ok(n)
     }
@@ -569,15 +678,22 @@ where
             return Ok(0);
         }
 
-        match self.read_contents(buf) {
-            Ok(n) => Ok(n),
-            Err(ReadError::Input(error)) => Err(error),
-            Err(ReadError::Package(kind, error)) => Err(error)
-                .with_context(|| Message::ReadingFile {
-                    path: self.path.clone().into(),
-                })
-                .map_err(|error| error.into_io(kind)),
-        }
+        let error = match self.read_contents(buf) {
+            Ok(n) => return Ok(n),
+            Err(error) => error,
+        };
+
+        let message = Message::ReadingFile {
+            path: self.path.clone().into(),
+        };
+
+        let (kind, result) = match error {
+            ReadError::Input(error) => return Err(error),
+            ReadError::OpeningCabinet(error) => (error.kind(), Err(error).context(message)),
+            ReadError::Package(kind, error) => (kind, Err(error).context(message)),
+        };
+
+        result.map_err(|error| error.into_io(kind))
     }
 }
 
@@ -1121,6 +1237,208 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// The path of each file, with its contents or the kind and source of the
+    /// error.
+    type Outcomes = Vec<(String, Result<Vec<u8>, (io::ErrorKind, String)>)>;
+
+    /// Read the files for which `read` gives `true`, with cabinets outside of
+    /// the package, and give the names of those which were opened.
+    fn external_contents(
+        package: &[u8],
+        cabinets: &[(&str, &[u8])],
+        read: fn(&str) -> bool,
+    ) -> (Outcomes, Vec<String>) {
+        let mut opened = Vec::new();
+        let mut open = |name: &str| {
+            opened.push(name.to_owned());
+
+            if name == "fails.cab" {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"));
+            }
+
+            let cabinet = cabinets.iter().find(|(other, _)| *other == name);
+            Ok(cabinet.map(|(_, data)| Cursor::new(*data)))
+        };
+
+        let mut reader = Reader::new(Cursor::new(package)).unwrap();
+        let mut files = reader.files_with_cabinets(&mut open).unwrap();
+        let mut out = Vec::new();
+
+        while let Some(mut file) = files.next_file().unwrap() {
+            if !read(file.path()) {
+                continue;
+            }
+
+            let path = file.path().to_owned();
+            let mut data = Vec::new();
+            let result = file.read_to_end(&mut data).map(|_| data);
+            let result = result.map_err(|error| {
+                let kind = error.kind();
+                let error = error.downcast::<Error>().unwrap();
+                assert_eq!(error.to_string(), format!("reading file `{path}`"));
+                let source = std::error::Error::source(&error).unwrap();
+                (kind, source.to_string())
+            });
+            out.push((path, result));
+        }
+
+        (out, opened)
+    }
+
+    #[test]
+    fn external_cabinets() {
+        let file = |name, data| CabFile { name, data };
+        let one = cab::build(&[file("F2", b"22"), file("F1", b"1")]).unwrap();
+        let two = cab::build(&[file("F3", b"333")]).unwrap();
+        let lacking = cab::build(&[file("F3", b"333"), file("F8", b"8")]).unwrap();
+        let inside = cab::build(&[file("F4", b"4444")]).unwrap();
+
+        let package = package_with_cabinets(
+            &[("TARGETDIR", None, "SourceDir")],
+            &[
+                ("TARGETDIR", "uncompressed", 20),
+                ("TARGETDIR", "1", 2),
+                ("TARGETDIR", "2", 1),
+                ("TARGETDIR", "3", 4),
+                ("TARGETDIR", "4", 3),
+                ("TARGETDIR", "missing", 5),
+                ("TARGETDIR", "fails", 6),
+                ("TARGETDIR", "text", 7),
+                ("TARGETDIR", "resized", 8),
+                ("TARGETDIR", "absent", 9),
+                ("TARGETDIR", "truncated", 10),
+            ],
+            &[
+                (2, Some("one.cab")),
+                (3, Some("#inside.cab")),
+                (4, Some("../two.cab")),
+                (5, Some("missing.cab")),
+                (6, Some("fails.cab")),
+                (7, Some("text.cab")),
+                (9, Some("lacking.cab")),
+                (10, Some("truncated.cab")),
+                (20, None),
+            ],
+            0,
+            vec![("inside.cab", inside)],
+        );
+        let cabinets = [
+            ("one.cab", &one[..]),
+            ("../two.cab", &two),
+            ("text.cab", &[b'x'; 100]),
+            ("lacking.cab", &lacking),
+            ("truncated.cab", &one[..40]),
+        ];
+
+        let ok = |path: &str, contents: &[u8]| (path.to_owned(), Ok(contents.to_vec()));
+        let error =
+            |path: &str, kind, message: &str| (path.to_owned(), Err((kind, message.to_owned())));
+        let invalid = io::ErrorKind::InvalidData;
+
+        let (contents, opened) = external_contents(&package, &cabinets, |_| true);
+        assert_eq!(
+            contents,
+            [
+                ok("2", b"22"),
+                ok("1", b"1"),
+                ok("4", b"4444"),
+                ok("3", b"333"),
+                error(
+                    "missing",
+                    io::ErrorKind::Unsupported,
+                    "cabinet `missing.cab` is outside of the package, which is not supported"
+                ),
+                error("fails", io::ErrorKind::PermissionDenied, "denied"),
+                error("text", invalid, "invalid package: not a cabinet"),
+                error(
+                    "resized",
+                    invalid,
+                    "invalid package: file has another size in its cabinet"
+                ),
+                error(
+                    "absent",
+                    invalid,
+                    "invalid package: file is missing from its cabinet"
+                ),
+                error(
+                    "truncated",
+                    io::ErrorKind::UnexpectedEof,
+                    "package is truncated"
+                ),
+                error(
+                    "uncompressed",
+                    io::ErrorKind::Unsupported,
+                    "files stored outside of a cabinet are not supported"
+                ),
+            ]
+        );
+        // Once for consecutive files, and only for those outside.
+        assert_eq!(
+            opened,
+            [
+                "one.cab",
+                "../two.cab",
+                "missing.cab",
+                "fails.cab",
+                "text.cab",
+                "lacking.cab",
+                "truncated.cab",
+            ]
+        );
+
+        // A cabinet is not opened for files which are skipped.
+        let (contents, opened) = external_contents(&package, &cabinets, |path| path == "3");
+        assert_eq!(contents, [ok("3", b"333")]);
+        assert_eq!(opened, ["../two.cab"]);
+
+        let (_, opened) = external_contents(&package, &cabinets, |path| path == "4");
+        assert!(opened.is_empty());
+        let (_, opened) = external_contents(&package, &cabinets, |_| false);
+        assert!(opened.is_empty());
+    }
+
+    /// The same cabinet gives the same contents inside and outside of a package,
+    /// here with MSZIP.
+    #[test]
+    fn external_cabinet_of_a_native_package() {
+        let mut file = CompoundFile::new(Cursor::new(NATIVE)).unwrap();
+        let name = streamname::encode("files.cab", false);
+        let cabinet = file.read_stream(&name, &mut { MAX_METADATA_SIZE });
+        let cabinet = cabinet.unwrap().unwrap();
+
+        // Drop the `#` by making the name in the string pool another one.
+        let mut package = NATIVE.to_vec();
+        let at = package
+            .windows(10)
+            .position(|w| w == b"#files.cab")
+            .unwrap();
+        package[at] = b'_';
+
+        let (contents, opened) = external_contents(&package, &[("_files.cab", &cabinet)], |_| true);
+        let expected = self::contents(NATIVE).unwrap().into_iter();
+        let expected = expected.map(|(path, result)| (path, Ok(result.unwrap())));
+        assert_eq!(contents, expected.collect::<Vec<_>>());
+        assert_eq!(opened, ["_files.cab"]);
+
+        for len in 0..cabinet.len() {
+            let cabinets = [("_files.cab", &cabinet[..len])];
+            let (contents, _) = external_contents(&package, &cabinets, |_| true);
+            assert!(contents.iter().any(|(_, result)| result.is_err()), "{len}");
+        }
+    }
+
+    #[test]
+    fn files_do_not_hold_the_reader() {
+        fn check<T: Send + Sync>(_: &T) {}
+
+        let mut reader = Reader::new(Cursor::new(NATIVE)).unwrap();
+        let mut open = |_: &str| Ok(None);
+        let files = reader.files_with_cabinets(&mut open).unwrap();
+        check(&files);
+        // The reader can be used while `files` is in scope but no longer used.
+        assert_eq!(reader.name(), "Hello Native");
     }
 
     #[test]

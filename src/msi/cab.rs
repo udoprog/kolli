@@ -2,14 +2,14 @@
 //! reader of uncompressed, MSZIP and LZX cabinets.
 
 use std::collections::HashMap;
-use std::io::{Read, Seek};
+use std::io::Read;
 
 use flate2::{Decompress, FlushDecompress, Status};
 
 use crate::Error;
 use crate::error::{Context, Message};
 
-use super::cfb::{CompoundFile, OpenStream, ReadError, u16_at, u32_at};
+use super::cfb::{ReadAt, ReadError, u16_at, u32_at};
 use super::invalid;
 use super::lzx::{Lzx, WindowSize};
 
@@ -149,9 +149,8 @@ impl Entry {
     }
 }
 
-/// Reader of a cabinet in a stream of a compound file.
+/// Reader of a cabinet, which is given the same input each time.
 pub(crate) struct Cabinet {
-    stream: OpenStream,
     folders: Vec<Folder>,
     entries: HashMap<Vec<u8>, Entry>,
     /// The size of the reserved area in each data block.
@@ -161,13 +160,9 @@ pub(crate) struct Cabinet {
 }
 
 impl Cabinet {
-    pub(crate) fn new<R>(file: &mut CompoundFile<R>, stream: OpenStream) -> Result<Self, ReadError>
-    where
-        R: Read + Seek,
-    {
+    pub(crate) fn new(input: &mut impl ReadAt) -> Result<Self, ReadError> {
         let mut headers = Headers {
-            file,
-            stream: &stream,
+            input,
             position: 0,
             buffer: Vec::new(),
             consumed: 0,
@@ -228,7 +223,6 @@ impl Cabinet {
         }
 
         Ok(Self {
-            stream,
             folders,
             entries,
             block_reserve,
@@ -244,16 +238,13 @@ impl Cabinet {
     ///
     /// Going backwards in a folder, or to another one, starts over from the
     /// first block of the folder.
-    pub(crate) fn read_at<R>(
+    pub(crate) fn read_at(
         &mut self,
-        file: &mut CompoundFile<R>,
+        input: &mut impl ReadAt,
         entry: Entry,
         position: u64,
         buf: &mut [u8],
-    ) -> Result<usize, ReadError>
-    where
-        R: Read + Seek,
-    {
+    ) -> Result<usize, ReadError> {
         let remaining = entry.size().saturating_sub(position);
         let want = usize::try_from(remaining).map_or(buf.len(), |n| n.min(buf.len()));
 
@@ -291,24 +282,23 @@ impl Cabinet {
                 return available.read(buf).map_err(ReadError::Input);
             }
 
-            reader.next_block(file, &self.stream, self.block_reserve, position)?;
+            reader.next_block(input, self.block_reserve, position)?;
         }
     }
 }
 
 /// Reads the headers of a cabinet in order.
-struct Headers<'a, R> {
-    file: &'a mut CompoundFile<R>,
-    stream: &'a OpenStream,
-    /// The position in the stream after `buffer`.
+struct Headers<'a, I> {
+    input: &'a mut I,
+    /// The position in the input after `buffer`.
     position: u64,
     buffer: Vec<u8>,
     consumed: usize,
 }
 
-impl<R> Headers<'_, R>
+impl<I> Headers<'_, I>
 where
-    R: Read + Seek,
+    I: ReadAt,
 {
     fn seek(&mut self, position: u64) {
         self.position = position;
@@ -316,13 +306,13 @@ where
         self.consumed = 0;
     }
 
-    /// Read more into the buffer, which fails at the end of the stream.
+    /// Read more into the buffer, which fails at the end of the input.
     fn fill(&mut self) -> Result<(), ReadError> {
         self.buffer.drain(..self.consumed.min(self.buffer.len()));
         self.consumed = 0;
 
         let mut part = [0; 4096];
-        let n = self.file.read_at(self.stream, self.position, &mut part)?;
+        let n = self.input.read_at(self.position, &mut part)?;
 
         if n == 0 {
             return Err(ReadError::truncated());
@@ -419,22 +409,18 @@ impl FolderReader {
 
     /// Advance to the next block. An uncompressed one which ends before
     /// `position` is not read.
-    fn next_block<R>(
+    fn next_block(
         &mut self,
-        file: &mut CompoundFile<R>,
-        stream: &OpenStream,
+        input: &mut impl ReadAt,
         reserve: usize,
         position: u64,
-    ) -> Result<(), ReadError>
-    where
-        R: Read + Seek,
-    {
+    ) -> Result<(), ReadError> {
         let Some(blocks) = self.blocks.checked_sub(1) else {
             return Err(invalid("file ends after its cabinet folder").into());
         };
 
         let mut header = [0; 8];
-        file.read_exact_at(stream, self.next, &mut header)?;
+        input.read_exact_at(self.next, &mut header)?;
 
         let checksum = u32_at(&header, 0)?;
         let stored = usize::from(u16_at(&header, 4)?);
@@ -465,12 +451,8 @@ impl FolderReader {
         // Both are limited by the size of their fields.
         let mut reserved = vec![0; reserve];
         let mut data = vec![0; stored];
-        file.read_exact_at(stream, after_header, &mut reserved)?;
-        file.read_exact_at(
-            stream,
-            after_header.saturating_add(reserve as u64),
-            &mut data,
-        )?;
+        input.read_exact_at(after_header, &mut reserved)?;
+        input.read_exact_at(after_header.saturating_add(reserve as u64), &mut data)?;
 
         if checksum != 0 {
             let mut sizes = header.get(4..).unwrap_or_default().to_vec();
@@ -587,13 +569,15 @@ impl Inflate {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::io::{self, Cursor, SeekFrom};
+    use std::io::{self, Cursor, Seek, SeekFrom};
     use std::rc::Rc;
 
     use flate2::{Compress, Compression, FlushCompress};
 
     use super::*;
-    use crate::msi::cfb::{INSTALLER_CLSID, Stream, write_cfb};
+    use crate::msi::cfb::{
+        CompoundFile, INSTALLER_CLSID, OpenStream, Stream, StreamInput, write_cfb,
+    };
     use crate::msi::lzx::encode;
 
     /// The compressed data of a block, and its size once decompressed.
@@ -751,6 +735,7 @@ mod tests {
 
     struct Fixture {
         file: CompoundFile<Input>,
+        stream: OpenStream,
         cabinet: Cabinet,
         read: Rc<Cell<usize>>,
         fail: Rc<Cell<Option<io::ErrorKind>>>,
@@ -774,10 +759,14 @@ mod tests {
             })
             .unwrap();
             let stream = file.stream("cab").unwrap().unwrap();
-            let cabinet = Cabinet::new(&mut file, stream)?;
+            let cabinet = Cabinet::new(&mut StreamInput {
+                file: &mut file,
+                stream: &stream,
+            })?;
 
             Ok(Self {
                 file,
+                stream,
                 cabinet,
                 read,
                 fail,
@@ -788,12 +777,16 @@ mod tests {
             let entry = self.cabinet.entry(name.as_bytes()).unwrap();
             let mut out = Vec::new();
             let mut part = [0; 10_000];
+            let mut input = StreamInput {
+                file: &mut self.file,
+                stream: &self.stream,
+            };
 
             loop {
                 let position = out.len() as u64;
                 match self
                     .cabinet
-                    .read_at(&mut self.file, entry, position, &mut part)?
+                    .read_at(&mut input, entry, position, &mut part)?
                 {
                     0 => return Ok(out),
                     n => out.extend_from_slice(&part[..n]),
@@ -805,7 +798,7 @@ mod tests {
     fn message(result: Result<Vec<u8>, ReadError>) -> (io::ErrorKind, String) {
         match result.unwrap_err() {
             ReadError::Package(kind, error) => (kind, error.to_string()),
-            ReadError::Input(error) => panic!("{error}"),
+            error => panic!("{error:?}"),
         }
     }
 
@@ -1077,8 +1070,18 @@ mod tests {
 
             let mut read = || {
                 let position = out.len() as u64;
-                let Fixture { file, cabinet, .. } = &mut fixture;
-                cabinet.read_at(file, entry, position, &mut part)
+                let Fixture {
+                    file,
+                    stream,
+                    cabinet,
+                    ..
+                } = &mut fixture;
+                cabinet.read_at(
+                    &mut StreamInput { file, stream },
+                    entry,
+                    position,
+                    &mut part,
+                )
             };
 
             let n = match read() {
