@@ -210,8 +210,9 @@ impl Builder {
 
     /// Build and write the MSIX package to the given writer.
     ///
-    /// Payload paths which only differ in ASCII case are duplicates, and no
-    /// segment of a path may end in `.`.
+    /// Payload paths which only differ in ASCII case are duplicates, no segment
+    /// of a path may end in `.`, and a file can't also be a directory of another
+    /// one.
     pub fn write_to<O>(self, mut out: O) -> Result<(), Error>
     where
         O: Write,
@@ -294,9 +295,25 @@ impl Builder {
             (SQUARE_44_LOGO_PATH, 44),
             (SQUARE_150_LOGO_PATH, 150),
         ] {
-            if !names.contains(&path.to_ascii_lowercase()) {
+            if names.insert(path.to_ascii_lowercase()) {
                 let png = png::solid_rgba(size, size, [0x2B, 0x57, 0x9A, 0xFF]);
                 payload.insert(path.to_owned(), png);
+            }
+        }
+
+        for path in payload.keys() {
+            let mut name = path.to_ascii_lowercase();
+
+            while let Some(at) = name.rfind('/') {
+                name.truncate(at);
+
+                if names.contains(&name) || is_reserved_path(&name) {
+                    return Err(Message::InvalidDestinationPath {
+                        path: path.to_owned(),
+                        reason: "a directory in the path is also a file",
+                    }
+                    .into());
+                }
             }
         }
 
@@ -914,6 +931,37 @@ mod tests {
                 "{path}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_files_which_are_also_directories() {
+        for (first, second, rejected) in [
+            ("a", "a/b", "a/b"),
+            ("A/b/c", "a", "A/b/c"),
+            ("a/b/c/d", "a/B", "a/b/c/d"),
+            ("x", "appxmanifest.xml/y", "appxmanifest.xml/y"),
+            ("x", "Assets/StoreLogo.png/y", "Assets/StoreLogo.png/y"),
+            ("x", "assets", SQUARE_150_LOGO_PATH),
+        ] {
+            let mut builder = Builder::new("hello", Architecture::X64);
+            builder.insert_file(first);
+            builder.insert_file(second);
+
+            let error = builder.write_to(Vec::new()).unwrap_err();
+            assert!(
+                matches!(
+                    error.message(),
+                    Message::InvalidDestinationPath { path, .. } if path == rejected
+                ),
+                "{first}, {second}: {error}"
+            );
+        }
+
+        let mut builder = Builder::new("hello", Architecture::X64);
+        builder.insert_file("a/b");
+        builder.insert_file("a/bc");
+        builder.insert_file("ab");
+        builder.write_to(Vec::new()).unwrap();
     }
 
     #[test]
