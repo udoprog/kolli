@@ -1,5 +1,5 @@
 //! Minimal Microsoft Cabinet (MS-CAB) archive writer (`COMP_TYPE_NONE`), and a
-//! reader of uncompressed and MSZIP cabinets.
+//! reader of uncompressed, MSZIP and LZX cabinets.
 
 use std::collections::HashMap;
 use std::io::{Read, Seek};
@@ -11,6 +11,7 @@ use crate::error::{Context, Message};
 
 use super::cfb::{CompoundFile, OpenStream, ReadError, u16_at, u32_at};
 use super::invalid;
+use super::lzx::{Lzx, WindowSize};
 
 const CFHEADER_SIZE: usize = 36;
 const CFFOLDER_SIZE: usize = 8;
@@ -118,6 +119,8 @@ const FLAG_RESERVE: u16 = 4;
 const FOLDER_CONTINUED: u16 = 0xFFFD;
 
 const COMPRESSION_MASK: u16 = 0xF;
+/// The size of the window as a power of two, in the high byte.
+const LZX_WINDOW_MASK: u8 = 0x1F;
 
 /// Upper limit of the strings in the headers, without the NUL.
 const MAX_STRING_SIZE: usize = 255;
@@ -376,22 +379,33 @@ struct FolderReader {
     /// The offset in the folder of `block`.
     start: u64,
     block: Vec<u8>,
-    inflate: Option<Inflate>,
+    decoder: Decoder,
+}
+
+enum Decoder {
+    Uncompressed,
+    Mszip(Inflate),
+    /// The decoder is made once there is a block, as its window is large.
+    Lzx(WindowSize, Option<Box<Lzx>>),
 }
 
 impl FolderReader {
     fn new(index: u16, folder: Folder) -> Result<Self, ReadError> {
-        let name = match folder.compression & COMPRESSION_MASK {
-            0 | 1 => None,
-            2 => Some("Quantum"),
-            3 => Some("LZX"),
+        let decoder = match folder.compression & COMPRESSION_MASK {
+            0 => Decoder::Uncompressed,
+            1 => Decoder::Mszip(Inflate::new()),
+            2 => {
+                let message = Message::UnsupportedCabinetCompression { name: "Quantum" };
+                return Err(ReadError::unsupported(message));
+            }
+            3 => {
+                let [_, bits] = folder.compression.to_le_bytes();
+                let size = WindowSize::from_bits(u16::from(bits & LZX_WINDOW_MASK))
+                    .context(invalid("bad LZX window size of a cabinet folder"))?;
+                Decoder::Lzx(size, None)
+            }
             _ => return Err(invalid("unknown cabinet compression").into()),
         };
-
-        if let Some(name) = name {
-            let message = Message::UnsupportedCabinetCompression { name };
-            return Err(ReadError::unsupported(message));
-        }
 
         Ok(Self {
             index,
@@ -399,7 +413,7 @@ impl FolderReader {
             blocks: folder.blocks,
             start: 0,
             block: Vec::new(),
-            inflate: (folder.compression & COMPRESSION_MASK == 1).then(Inflate::new),
+            decoder,
         })
     }
 
@@ -430,7 +444,9 @@ impl FolderReader {
             return Err(ReadError::unsupported(Message::SplitCabinet));
         }
 
-        if size > CFDATA_BLOCK_SIZE || (self.inflate.is_none() && stored != size) {
+        let uncompressed = matches!(self.decoder, Decoder::Uncompressed);
+
+        if size > CFDATA_BLOCK_SIZE || (uncompressed && stored != size) {
             return Err(invalid("bad size of a cabinet data block").into());
         }
 
@@ -438,7 +454,7 @@ impl FolderReader {
         let after_header = self.next.saturating_add(header.len() as u64);
         let next = after_header.saturating_add(reserve.saturating_add(stored) as u64);
 
-        if self.inflate.is_none() && start.saturating_add(size as u64) <= position {
+        if uncompressed && start.saturating_add(size as u64) <= position {
             self.start = start.saturating_add(size as u64);
             self.block.clear();
             self.next = next;
@@ -465,9 +481,13 @@ impl FolderReader {
             }
         }
 
-        self.block = match &mut self.inflate {
-            Some(inflate) => inflate.block(&data, size)?,
-            None => data,
+        self.block = match &mut self.decoder {
+            Decoder::Uncompressed => data,
+            Decoder::Mszip(inflate) => inflate.block(&data, size)?,
+            Decoder::Lzx(window, lzx) => lzx
+                .get_or_insert_with(|| Box::new(Lzx::new(*window)))
+                .decompress_next(&data, size)
+                .map_err(|error| invalid(error.reason()))?,
         };
         self.start = start;
         self.next = next;
@@ -574,6 +594,7 @@ mod tests {
 
     use super::*;
     use crate::msi::cfb::{INSTALLER_CLSID, Stream, write_cfb};
+    use crate::msi::lzx::encode;
 
     /// The compressed data of a block, and its size once decompressed.
     type Block = (Vec<u8>, usize);
@@ -609,6 +630,28 @@ mod tests {
             (block, data.len())
         });
         blocks.collect()
+    }
+
+    /// Compress what [`repeated`] gives, with a window of 128 KiB.
+    fn lzx(data: &[u8]) -> Vec<Block> {
+        let mut tokens = Vec::new();
+        let mut position = 0;
+
+        while position < data.len() {
+            let block = CFDATA_BLOCK_SIZE - position % CFDATA_BLOCK_SIZE;
+            let len = block.min(data.len() - position).min(257);
+
+            if position < 32_000 || len < 2 {
+                tokens.push(encode::Token::Literal(data[position]));
+                position += 1;
+            } else {
+                tokens.push(encode::Token::Match(32_000, len as u16));
+                position += len;
+            }
+        }
+
+        let size = WindowSize::from_bits(17).unwrap();
+        encode::encode(size, None, &[encode::Block::Verbatim(&tokens)])
     }
 
     /// Write a cabinet with the given folders, as `(compression, blocks)`, and
@@ -770,12 +813,15 @@ mod tests {
     fn folders_and_reserved_areas() {
         let a = repeated(100_000);
         let b = a.iter().rev().copied().collect::<Vec<_>>();
-        let compressed = mszip(&a);
-        assert!(compressed[1].0.len() < 1000, "refers to the first block");
+        let folders = [(1, mszip(&a)), (0x1103, lzx(&a))];
 
-        for flags in 0..8 {
+        for (_, blocks) in &folders {
+            assert!(blocks[1].0.len() < 1000, "refers to the first block");
+        }
+
+        for (flags, folder) in (0..8).flat_map(|flags| folders.each_ref().map(|f| (flags, f))) {
             let cabinet = cabinet(
-                &[(1, compressed.clone()), (0, uncompressed(&b))],
+                &[folder.clone(), (0, uncompressed(&b))],
                 &[
                     ("first", 0, 0, 40_000),
                     ("empty", 0, 40_000, 0),
@@ -828,7 +874,11 @@ mod tests {
         let files = files.map(|(n, name)| (name.as_str(), 0, n * 1024, 1024));
         let files = files.collect::<Vec<_>>();
 
-        for folder in [(1, mszip(&data)), (0, uncompressed(&data))] {
+        for folder in [
+            (1, mszip(&data)),
+            (0x1103, lzx(&data)),
+            (0, uncompressed(&data)),
+        ] {
             let size = folder.1.iter().map(|(data, _)| data.len() + 8).sum();
             let mut fixture = Fixture::new(cabinet(&[folder], &files, 0)).unwrap();
             fixture.read.set(0);
@@ -882,7 +932,6 @@ mod tests {
 
         let split = "files split between several cabinets are not supported";
         for (compression, folder, size, expected) in [
-            (0x1503, 0, 4, "unsupported cabinet compression LZX"),
             (0x0e72, 0, 4, "unsupported cabinet compression Quantum"),
             (0, 0xfffd, 4, split),
             (0, 0xfffe, 4, split),
@@ -914,6 +963,13 @@ mod tests {
             (1, b"CK".to_vec(), 4),
             (1, b"C".to_vec(), 4),
             (1, deflated[2..].to_vec(), 4),
+            (0x1103, b"data".to_vec(), 4),
+            (0x1103, Vec::new(), 4),
+            (0x1103, lzx(b"data").remove(0).0, 5),
+            // Windows of 16 KiB, 4 MiB and one byte.
+            (0x0e03, lzx(b"data").remove(0).0, 4),
+            (0x1603, lzx(b"data").remove(0).0, 4),
+            (0x0003, lzx(b"data").remove(0).0, 4),
         ] {
             let data = cabinet(&[(compression, vec![(block, size)])], &[("a", 0, 0, 3)], 0);
             let (kind, _) = message(Fixture::new(data).unwrap().read("a"));
@@ -977,10 +1033,40 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_lzx_block() {
+        let data = repeated(100_000);
+        let mut blocks = lzx(&data);
+        // The end of the second of four blocks, which no longer has a match.
+        blocks[1].0.truncate(100);
+        let files = [
+            ("before", 0, 0, 1000),
+            ("bad", 0, 40_000, 1000),
+            ("after", 0, 80_000, 1000),
+        ];
+        let mut fixture = Fixture::new(cabinet(&[(0x1103, blocks)], &files, 0)).unwrap();
+
+        // Trying again, or reading what comes after, does not give bad data.
+        for _ in 0..2 {
+            for name in ["bad", "bad", "after"] {
+                let (kind, _) = message(fixture.read(name));
+                assert_eq!(kind, io::ErrorKind::InvalidData, "{name}");
+            }
+
+            assert!(fixture.read("before").unwrap() == data[..1000]);
+        }
+    }
+
+    #[test]
     fn input_errors() {
         let data = repeated(100_000);
-        let cabinet = cabinet(&[(1, mszip(&data))], &[("a", 0, 0, data.len())], 0);
-        let mut fixture = Fixture::new(cabinet).unwrap();
+
+        for folder in [(1, mszip(&data)), (0x1103, lzx(&data))] {
+            let cabinet = cabinet(&[folder], &[("a", 0, 0, data.len())], 0);
+            check_input_errors(Fixture::new(cabinet).unwrap(), &data);
+        }
+    }
+
+    fn check_input_errors(mut fixture: Fixture, data: &[u8]) {
         let entry = fixture.cabinet.entry(b"a").unwrap();
         let mut out = Vec::new();
         let mut part = [0; 10_000];

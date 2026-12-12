@@ -3,6 +3,7 @@
 mod builder;
 mod cab;
 mod cfb;
+mod lzx;
 mod reader;
 mod streamname;
 mod stringpool;

@@ -26,7 +26,7 @@ const ATTRIBUTE_NONCOMPRESSED: u16 = 0x2000;
 /// code page, text that is not ASCII is an error.
 ///
 /// The contents of files can be read from cabinets inside of the package which
-/// are uncompressed or use MSZIP. Other files are only listed.
+/// are uncompressed or use MSZIP or LZX. Other files are only listed.
 ///
 /// # Examples
 ///
@@ -450,9 +450,10 @@ impl<R> Files<'_, R> {
 
 /// A file in a package, whose contents are read through [`Read`].
 ///
-/// Files which are not in a cabinet inside of the package, are split between
-/// several cabinets or use LZX or Quantum compression cannot be read, which
-/// fails with an [`io::Error`] of the kind
+/// The contents may be uncompressed or use MSZIP or LZX. Files which are not in
+/// a cabinet inside of the package, are split between several cabinets or use
+/// Quantum compression cannot be read, which fails with an [`io::Error`] of the
+/// kind
 /// [`Unsupported`][io::ErrorKind::Unsupported]. For a malformed package it is
 /// [`InvalidData`][io::ErrorKind::InvalidData] or
 /// [`UnexpectedEof`][io::ErrorKind::UnexpectedEof]. All of these wrap an
