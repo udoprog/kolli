@@ -1,0 +1,84 @@
+# kolli
+
+[<img alt="github" src="https://img.shields.io/badge/github-udoprog/kolli-8da0cb?style=for-the-badge&logo=github" height="20">](https://github.com/udoprog/kolli)
+[<img alt="crates.io" src="https://img.shields.io/crates/v/kolli.svg?style=for-the-badge&color=fc8d62&logo=rust" height="20">](https://crates.io/crates/kolli)
+[<img alt="docs.rs" src="https://img.shields.io/badge/docs.rs-kolli-66c2a5?style=for-the-badge&logoColor=white&logo=data:image/svg+xml;base64,PHN2ZyByb2xlPSJpbWciIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmlld0JveD0iMCAwIDUxMiA1MTIiPjxwYXRoIGZpbGw9IiNmNWY1ZjUiIGQ9Ik00ODguNiAyNTAuMkwzOTIgMjE0VjEwNS41YzAtMTUtOS4zLTI4LjQtMjMuNC0zMy43bC0xMDAtMzcuNWMtOC4xLTMuMS0xNy4xLTMuMS0yNS4zIDBsLTEwMCAzNy41Yy0xNC4xIDUuMy0yMy40IDE4LjctMjMuNCAzMy43VjIxNGwtOTYuNiAzNi4yQzkuMyAyNTUuNSAwIDI2OC45IDAgMjgzLjlWMzk0YzAgMTMuNiA3LjcgMjYuMSAxOS45IDMyLjJsMTAwIDUwYzEwLjEgNS4xIDIyLjEgNS4xIDMyLjIgMGwxMDMuOS01MiAxMDMuOSA1MmMxMC4xIDUuMSAyMi4xIDUuMSAzMi4yIDBsMTAwLTUwYzEyLjItNi4xIDE5LjktMTguNiAxOS45LTMyLjJWMjgzLjljMC0xNS05LjMtMjguNC0yMy40LTMzLjd6TTM1OCAyMTQuOGwtODUgMzEuOXYtNjguMmw4NS0zN3Y3My4zek0xNTQgMTA0LjFsMTAyLTM4LjIgMTAyIDM4LjJ2LjZsLTEwMiA0MS40LTEwMi00MS40di0uNnptODQgMjkxLjFsLTg1IDQyLjV2LTc5LjFsODUtMzguOHY3NS40em0wLTExMmwtMTAyIDQxLjQtMTAyLTQxLjR2LS42bDEwMi0zOC4yIDEwMiAzOC4ydi42em0yNDAgMTEybC04NSA0Mi41di03OS4xbDg1LTM4Ljh2NzUuNHptMC0xMTJsLTEwMiA0MS40LTEwMi00MS40di0uNmwxMDItMzguMiAxMDIgMzguMnYuNnoiPjwvcGF0aD48L3N2Zz4K" height="20">](https://docs.rs/kolli)
+[<img alt="build status" src="https://img.shields.io/github/actions/workflow/status/udoprog/kolli/ci.yml?branch=main&style=for-the-badge" height="20">](https://github.com/udoprog/kolli/actions?query=branch%3Amain)
+
+Read and write software packages.
+
+Packages are handled without calling out to the native packaging tools, so
+a package for one system can be built on another.
+
+Reading packages is planned but not implemented yet. For now every format
+has a `Builder` which writes packages.
+
+<br>
+
+## Usage
+
+Add `kolli` to your `Cargo.toml`:
+
+```toml
+[dependencies]
+kolli = "0.1.0"
+```
+
+<br>
+
+## Features
+
+Each package format is a module enabled by the feature of the same name.
+All of them are enabled by default.
+
+* `deb` for Debian packages, see [`deb`].
+* `msi` for Windows Installer packages, see [`msi`].
+* `msix` for Windows MSIX packages, see [`msix`].
+* `rpm` for RPM packages, see [`rpm`].
+
+<br>
+
+## Examples
+
+Build an rpm:
+
+```rust
+use kolli::rpm::Builder;
+
+let mut builder = Builder::new("hello", "x86_64");
+builder.version("1.2.3").license("MIT").description("Says hello");
+
+builder
+    .insert_file("usr/bin/hello")
+    .contents(b"#!/bin/sh\necho hello\n".to_vec())
+    .mode(0o100755);
+
+builder.insert_depends("bash").ge("5.0");
+
+let mut out = Vec::new();
+builder.write_to(&mut out)?;
+```
+
+Build a deb:
+
+```rust
+use kolli::deb::{Architecture, Builder};
+
+let mut builder = Builder::new("hello", Architecture::Amd64);
+builder.version("1.2.3-1").description("Says hello");
+
+builder
+    .insert_file("usr/bin/hello")
+    .contents(b"#!/bin/sh\necho hello\n".to_vec())
+    .mode(0o100755);
+
+builder.insert_depends("bash").version(">= 5.0");
+
+let mut out = Vec::new();
+builder.write_to(&mut out)?;
+```
+
+[`deb`]: https://docs.rs/kolli/latest/kolli/deb/index.html
+[`msi`]: https://docs.rs/kolli/latest/kolli/msi/index.html
+[`msix`]: https://docs.rs/kolli/latest/kolli/msix/index.html
+[`rpm`]: https://docs.rs/kolli/latest/kolli/rpm/index.html
