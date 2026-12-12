@@ -315,7 +315,8 @@ impl Builder {
             let adding = || Message::AddingEntry {
                 path: path.to_owned(),
             };
-            zip.start_file(path, stored_opts).with_context(adding)?;
+            zip.start_file(part_name(path), stored_opts)
+                .with_context(adding)?;
             let data_start = zip.get_ref().with_context(adding)?.position();
             let lfh_size = u32::try_from(data_start - lfh_start).context(Message::ZipTooLarge)?;
             zip.write_all(data).with_context(adding)?;
@@ -344,7 +345,7 @@ impl Builder {
 
         // Write payload files first.
         for (path, data) in &payload {
-            if let Some(ext) = extension_of(path) {
+            if let Some(ext) = extension_of(&part_name(path)) {
                 extensions.insert(ext);
             }
             blockmap_entries.push(add_blockmapped(&mut zip, path, data)?);
@@ -464,10 +465,48 @@ fn extension_of(path: &str) -> Option<String> {
     }
 }
 
-fn xml_escape(s: &str) -> String {
+/// The name of the part a payload file is stored as, percent-encoding the same
+/// characters as `MakeAppx` does.
+fn part_name(path: &str) -> String {
+    let mut name = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        match byte {
+            b' '
+            | b'!'
+            | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'\''
+            | b'('
+            | b')'
+            | b'+'
+            | b','
+            | b';'
+            | b'='
+            | b'@'
+            | b'['
+            | b']'
+            | b'^'
+            | b'`'
+            | b'{'
+            | b'}'
+            | 0x80.. => {
+                name.push_str(&format!("%{byte:02X}"));
+            }
+            _ => name.push(char::from(byte)),
+        }
+    }
+    name
+}
+
+/// Escape element content.
+fn escape_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
+            // A literal carriage return is read back as a line feed.
+            '\r' => out.push_str("&#13;"),
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
@@ -477,6 +516,13 @@ fn xml_escape(s: &str) -> String {
         }
     }
     out
+}
+
+/// Escape the value of an attribute.
+fn escape_attribute(s: &str) -> String {
+    // Literal tabs and line feeds in a value are read back as spaces. Escaping
+    // the content never introduces either.
+    escape_text(s).replace('\t', "&#9;").replace('\n', "&#10;")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -502,24 +548,24 @@ fn build_manifest_xml(
     );
     xml.push_str(&format!(
         "  <Identity Name=\"{}\" Publisher=\"{}\" Version=\"{}\" ProcessorArchitecture=\"{}\" />\n",
-        xml_escape(name),
-        xml_escape(publisher),
-        xml_escape(version),
-        xml_escape(arch),
+        escape_attribute(name),
+        escape_attribute(publisher),
+        escape_attribute(version),
+        escape_attribute(arch),
     ));
     xml.push_str("  <Properties>\n");
     xml.push_str(&format!(
         "    <DisplayName>{}</DisplayName>\n",
-        xml_escape(display_name)
+        escape_text(display_name)
     ));
     xml.push_str(&format!(
         "    <PublisherDisplayName>{}</PublisherDisplayName>\n",
-        xml_escape(publisher_display_name)
+        escape_text(publisher_display_name)
     ));
     if !description.is_empty() {
         xml.push_str(&format!(
             "    <Description>{}</Description>\n",
-            xml_escape(description)
+            escape_text(description)
         ));
     }
     xml.push_str("    <Logo>Assets\\StoreLogo.png</Logo>\n");
@@ -550,19 +596,19 @@ fn build_manifest_xml(
             let alias = bin.rsplit('/').next().unwrap_or(bin.as_str());
             xml.push_str(&format!(
                 "    <Application Id=\"{app_id}\" Executable=\"{}\" EntryPoint=\"Windows.FullTrustApplication\">\n",
-                xml_escape(&exe_win),
+                escape_attribute(&exe_win),
             ));
             xml.push_str(&format!(
                 "      <uap:VisualElements DisplayName=\"{}\" Description=\"{}\" BackgroundColor=\"transparent\" Square150x150Logo=\"Assets\\Square150x150Logo.png\" Square44x44Logo=\"Assets\\Square44x44Logo.png\" />\n",
-                xml_escape(display_name),
-                xml_escape(app_desc),
+                escape_attribute(display_name),
+                escape_attribute(app_desc),
             ));
             xml.push_str("      <Extensions>\n");
             xml.push_str("        <uap5:Extension Category=\"windows.appExecutionAlias\">\n");
             xml.push_str("          <uap5:AppExecutionAlias>\n");
             xml.push_str(&format!(
                 "            <uap5:ExecutionAlias Alias=\"{}\" />\n",
-                xml_escape(alias),
+                escape_attribute(alias),
             ));
             xml.push_str("          </uap5:AppExecutionAlias>\n");
             xml.push_str("        </uap5:Extension>\n");
@@ -589,14 +635,14 @@ fn build_blockmap_xml(entries: &[BlockMapEntry]) -> String {
         if entry.blocks.is_empty() {
             xml.push_str(&format!(
                 "  <File Name=\"{}\" Size=\"{}\" LfhSize=\"{}\" />\n",
-                xml_escape(&entry.blockmap_name),
+                escape_attribute(&entry.blockmap_name),
                 entry.uncompressed_size,
                 entry.lfh_size,
             ));
         } else {
             xml.push_str(&format!(
                 "  <File Name=\"{}\" Size=\"{}\" LfhSize=\"{}\">\n",
-                xml_escape(&entry.blockmap_name),
+                escape_attribute(&entry.blockmap_name),
                 entry.uncompressed_size,
                 entry.lfh_size,
             ));
@@ -625,7 +671,7 @@ fn build_content_types_xml(extensions: &BTreeSet<String>) -> String {
         };
         xml.push_str(&format!(
             "  <Default Extension=\"{}\" ContentType=\"{content_type}\" />\n",
-            xml_escape(ext),
+            escape_attribute(ext),
         ));
     }
     xml.push_str(
@@ -645,6 +691,111 @@ mod tests {
     use relative_path::RelativePath;
 
     use super::*;
+    use crate::msix::Reader;
+
+    #[test]
+    fn percent_encodes_part_names() {
+        // Each path, its part name, and its name in the block map.
+        let cases = [
+            ("a b.txt", "a%20b.txt"),
+            ("a%20b.txt", "a%2520b.txt"),
+            ("#+[1].txt", "%23%2B%5B1%5D.txt"),
+            (
+                "!$&'(),;=@^`{}",
+                "%21%24%26%27%28%29%2C%3B%3D%40%5E%60%7B%7D",
+            ),
+            (
+                "dir name/räksmörgås 🦀",
+                "dir%20name/r%C3%A4ksm%C3%B6rg%C3%A5s%20%F0%9F%A6%80",
+            ),
+            ("e.a b", "e.a%20b"),
+        ];
+
+        let mut builder = Builder::new("hello", Architecture::X64);
+
+        for (path, _) in cases {
+            builder.insert_file(path).contents(path.into());
+        }
+
+        let mut bytes = Vec::new();
+        builder.write_to(&mut bytes).unwrap();
+
+        let mut archive = ::zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+
+        let mut blockmap = String::new();
+        archive
+            .by_name("AppxBlockMap.xml")
+            .unwrap()
+            .read_to_string(&mut blockmap)
+            .unwrap();
+
+        for (path, part) in cases {
+            assert!(archive.index_for_name(part).is_some(), "{part}");
+
+            let name = escape_attribute(&path.replace('/', "\\"));
+            let lfh_size = 30 + part.len();
+            let entry = format!(
+                "Name=\"{name}\" Size=\"{}\" LfhSize=\"{lfh_size}\"",
+                path.len()
+            );
+            assert!(blockmap.contains(&entry), "{entry}\n{blockmap}");
+        }
+
+        let mut content_types = String::new();
+        archive
+            .by_name("[Content_Types].xml")
+            .unwrap()
+            .read_to_string(&mut content_types)
+            .unwrap();
+        assert!(content_types.contains("Extension=\"a%20b\""));
+
+        let mut reader = Reader::new(Cursor::new(&bytes)).unwrap();
+        let mut files = reader.files().unwrap();
+        let mut read = BTreeMap::new();
+
+        while let Some(mut file) = files.next_file().unwrap() {
+            let mut contents = Vec::new();
+            file.read_to_end(&mut contents).unwrap();
+            read.insert(file.path().to_owned(), contents);
+        }
+
+        for (path, _) in cases {
+            assert_eq!(
+                read.get(path).map(Vec::as_slice),
+                Some(path.as_bytes()),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn whitespace_in_metadata_is_read_back() {
+        let publisher = "CN=a\r\n\tb";
+        let text = " a\r\nb\rc\n\td ";
+
+        let mut builder = Builder::new("hello", Architecture::X64);
+        builder
+            .publisher(publisher)
+            .display_name(text)
+            .publisher_display_name(text)
+            .description(text);
+        builder.insert_binary("a.exe");
+
+        let mut bytes = Vec::new();
+        builder.write_to(&mut bytes).unwrap();
+
+        let reader = Reader::new(Cursor::new(&bytes)).unwrap();
+        assert_eq!(reader.publisher(), publisher);
+        assert_eq!(reader.display_name(), Some(text));
+        assert_eq!(reader.publisher_display_name(), Some(text));
+        assert_eq!(reader.description(), Some(text));
+    }
+
+    #[test]
+    fn escapes_attribute_whitespace() {
+        assert_eq!(escape_attribute("\t\r\n&"), "&#9;&#13;&#10;&amp;");
+        assert_eq!(escape_text("\t\r\n&"), "\t&#13;\n&amp;");
+    }
 
     #[test]
     fn builds_valid_msix_with_blockmap_and_manifest() {
