@@ -47,6 +47,8 @@ impl core::error::Error for Error {
             #[cfg(any(feature = "deb", feature = "rpm"))]
             Source::SystemTime(error) => Some(error),
             #[cfg(feature = "msix")]
+            Source::Xml(error) => Some(error),
+            #[cfg(feature = "msix")]
             Source::Zip(error) => Some(error),
         }
     }
@@ -71,6 +73,8 @@ enum Source {
     ParseInt(std::num::ParseIntError),
     #[cfg(any(feature = "deb", feature = "rpm"))]
     SystemTime(std::time::SystemTimeError),
+    #[cfg(feature = "msix")]
+    Xml(quick_xml::Error),
     #[cfg(feature = "msix")]
     Zip(zip::result::ZipError),
 }
@@ -105,6 +109,13 @@ impl From<std::num::ParseIntError> for Source {
 impl From<std::time::SystemTimeError> for Source {
     fn from(error: std::time::SystemTimeError) -> Self {
         Self::SystemTime(error)
+    }
+}
+
+#[cfg(feature = "msix")]
+impl From<quick_xml::Error> for Source {
+    fn from(error: quick_xml::Error) -> Self {
+        Self::Xml(error)
     }
 }
 
@@ -153,6 +164,26 @@ pub(crate) enum Message {
     FinishingZip,
     #[cfg(feature = "msix")]
     ZipTooLarge,
+    #[cfg(feature = "msix")]
+    ReadingPackage,
+    #[cfg(feature = "msix")]
+    ReadingManifest,
+    #[cfg(feature = "msix")]
+    InvalidManifest {
+        reason: &'static str,
+    },
+    #[cfg(feature = "msix")]
+    UnsupportedBundle,
+    #[cfg(feature = "msix")]
+    DirectoryTooLarge,
+    #[cfg(feature = "msix")]
+    LargerThanDeclared {
+        path: String,
+    },
+    #[cfg(feature = "msix")]
+    SmallerThanDeclared {
+        path: String,
+    },
     #[cfg(feature = "rpm")]
     BuildingHeader,
     #[cfg(feature = "rpm")]
@@ -212,6 +243,24 @@ impl fmt::Display for Message {
             Self::FinishingZip => write!(f, "finishing MSIX archive"),
             #[cfg(feature = "msix")]
             Self::ZipTooLarge => write!(f, "MSIX archive exceeds 4 GiB ZIP32 limit"),
+            #[cfg(feature = "msix")]
+            Self::ReadingPackage => write!(f, "reading package"),
+            #[cfg(feature = "msix")]
+            Self::ReadingManifest => write!(f, "reading AppxManifest.xml"),
+            #[cfg(feature = "msix")]
+            Self::InvalidManifest { reason } => write!(f, "invalid AppxManifest.xml: {reason}"),
+            #[cfg(feature = "msix")]
+            Self::UnsupportedBundle => write!(f, "MSIX bundles are not supported"),
+            #[cfg(feature = "msix")]
+            Self::DirectoryTooLarge => write!(f, "zip central directory is too large"),
+            #[cfg(feature = "msix")]
+            Self::LargerThanDeclared { path } => {
+                write!(f, "file `{path}` is larger than its declared size")
+            }
+            #[cfg(feature = "msix")]
+            Self::SmallerThanDeclared { path } => {
+                write!(f, "file `{path}` is smaller than its declared size")
+            }
             #[cfg(feature = "rpm")]
             Self::BuildingHeader => write!(f, "building header"),
             #[cfg(feature = "rpm")]
