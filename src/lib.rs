@@ -93,6 +93,9 @@ mod error;
 pub use self::error::Error;
 
 #[cfg(feature = "deb")]
+mod decompress;
+
+#[cfg(feature = "deb")]
 #[cfg_attr(docsrs, doc(cfg(feature = "deb")))]
 pub mod deb;
 #[cfg(feature = "msi")]

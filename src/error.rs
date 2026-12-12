@@ -23,6 +23,13 @@ impl Error {
         }
     }
 
+    /// Wrap this in an [`io::Error`], for use in implementations of
+    /// [`io::Read`].
+    #[cfg(feature = "deb")]
+    pub(crate) fn into_io(self, kind: io::ErrorKind) -> io::Error {
+        io::Error::new(kind, self)
+    }
+
     #[cfg(test)]
     pub(crate) fn message(&self) -> &Message {
         &self.message
@@ -42,10 +49,12 @@ impl core::error::Error for Error {
             Source::Io(error) => Some(error),
             #[cfg(any(feature = "msi", feature = "msix", feature = "rpm"))]
             Source::TryFromInt(error) => Some(error),
-            #[cfg(feature = "msix")]
+            #[cfg(any(feature = "deb", feature = "msix"))]
             Source::ParseInt(error) => Some(error),
             #[cfg(any(feature = "deb", feature = "rpm"))]
             Source::SystemTime(error) => Some(error),
+            #[cfg(feature = "deb")]
+            Source::Utf8(error) => Some(error),
             #[cfg(feature = "msix")]
             Source::Xml(error) => Some(error),
             #[cfg(feature = "msix")]
@@ -69,10 +78,12 @@ enum Source {
     Io(io::Error),
     #[cfg(any(feature = "msi", feature = "msix", feature = "rpm"))]
     TryFromInt(TryFromIntError),
-    #[cfg(feature = "msix")]
+    #[cfg(any(feature = "deb", feature = "msix"))]
     ParseInt(std::num::ParseIntError),
     #[cfg(any(feature = "deb", feature = "rpm"))]
     SystemTime(std::time::SystemTimeError),
+    #[cfg(feature = "deb")]
+    Utf8(std::str::Utf8Error),
     #[cfg(feature = "msix")]
     Xml(quick_xml::Error),
     #[cfg(feature = "msix")]
@@ -98,7 +109,7 @@ impl From<TryFromIntError> for Source {
     }
 }
 
-#[cfg(feature = "msix")]
+#[cfg(any(feature = "deb", feature = "msix"))]
 impl From<std::num::ParseIntError> for Source {
     fn from(error: std::num::ParseIntError) -> Self {
         Self::ParseInt(error)
@@ -109,6 +120,13 @@ impl From<std::num::ParseIntError> for Source {
 impl From<std::time::SystemTimeError> for Source {
     fn from(error: std::time::SystemTimeError) -> Self {
         Self::SystemTime(error)
+    }
+}
+
+#[cfg(feature = "deb")]
+impl From<std::str::Utf8Error> for Source {
+    fn from(error: std::str::Utf8Error) -> Self {
+        Self::Utf8(error)
     }
 }
 
@@ -158,14 +176,65 @@ pub(crate) enum Message {
     BuildingDataArchive,
     #[cfg(feature = "deb")]
     TimestampBeforeEpoch,
+    #[cfg(any(feature = "deb", feature = "msix"))]
+    ReadingPackage,
+    #[cfg(feature = "deb")]
+    ReadingControl,
+    #[cfg(feature = "deb")]
+    ReadingEntry,
+    #[cfg(feature = "deb")]
+    Decompressing,
+    #[cfg(feature = "deb")]
+    Truncated,
+    #[cfg(feature = "deb")]
+    ChecksumMismatch,
+    #[cfg(feature = "deb")]
+    InvalidPackage {
+        reason: &'static str,
+    },
+    #[cfg(feature = "deb")]
+    InvalidControl {
+        reason: &'static str,
+    },
+    #[cfg(feature = "deb")]
+    InvalidDependency {
+        value: String,
+    },
+    #[cfg(feature = "deb")]
+    InvalidEncoding {
+        what: &'static str,
+    },
+    #[cfg(feature = "deb")]
+    TooLarge {
+        what: &'static str,
+        limit: u64,
+    },
+    #[cfg(feature = "deb")]
+    MissingMember {
+        name: &'static str,
+    },
+    #[cfg(feature = "deb")]
+    MissingField {
+        name: &'static str,
+    },
+    #[cfg(feature = "deb")]
+    UnsupportedVersion {
+        version: String,
+    },
+    #[cfg(feature = "deb")]
+    UnsupportedCompression {
+        member: String,
+    },
+    #[cfg(feature = "deb")]
+    UnsupportedEntry {
+        reason: &'static str,
+    },
     #[cfg(feature = "msi")]
     CabinetTooLarge,
     #[cfg(feature = "msix")]
     FinishingZip,
     #[cfg(feature = "msix")]
     ZipTooLarge,
-    #[cfg(feature = "msix")]
-    ReadingPackage,
     #[cfg(feature = "msix")]
     ReadingManifest,
     #[cfg(feature = "msix")]
@@ -237,14 +306,50 @@ impl fmt::Display for Message {
             Self::TimestampBeforeEpoch => {
                 write!(f, "modification time is before the UNIX epoch")
             }
+            #[cfg(any(feature = "deb", feature = "msix"))]
+            Self::ReadingPackage => write!(f, "reading package"),
+            #[cfg(feature = "deb")]
+            Self::ReadingControl => write!(f, "reading control archive"),
+            #[cfg(feature = "deb")]
+            Self::ReadingEntry => write!(f, "reading archive entry"),
+            #[cfg(feature = "deb")]
+            Self::Decompressing => write!(f, "decompressing package"),
+            #[cfg(feature = "deb")]
+            Self::Truncated => write!(f, "package is truncated"),
+            #[cfg(feature = "deb")]
+            Self::ChecksumMismatch => write!(f, "checksum mismatch"),
+            #[cfg(feature = "deb")]
+            Self::InvalidPackage { reason } => write!(f, "invalid package: {reason}"),
+            #[cfg(feature = "deb")]
+            Self::InvalidControl { reason } => write!(f, "invalid control file: {reason}"),
+            #[cfg(feature = "deb")]
+            Self::InvalidDependency { value } => write!(f, "invalid dependency `{value}`"),
+            #[cfg(feature = "deb")]
+            Self::InvalidEncoding { what } => write!(f, "{what} is not valid UTF-8"),
+            #[cfg(feature = "deb")]
+            Self::TooLarge { what, limit } => {
+                write!(f, "{what} is larger than the limit of {limit} bytes")
+            }
+            #[cfg(feature = "deb")]
+            Self::MissingMember { name } => write!(f, "missing package member `{name}`"),
+            #[cfg(feature = "deb")]
+            Self::MissingField { name } => write!(f, "missing control field `{name}`"),
+            #[cfg(feature = "deb")]
+            Self::UnsupportedVersion { version } => {
+                write!(f, "unsupported package format version `{version}`")
+            }
+            #[cfg(feature = "deb")]
+            Self::UnsupportedCompression { member } => {
+                write!(f, "unsupported compression of package member `{member}`")
+            }
+            #[cfg(feature = "deb")]
+            Self::UnsupportedEntry { reason } => write!(f, "unsupported archive entry: {reason}"),
             #[cfg(feature = "msi")]
             Self::CabinetTooLarge => write!(f, "CAB archive size exceeds 4 GiB limit"),
             #[cfg(feature = "msix")]
             Self::FinishingZip => write!(f, "finishing MSIX archive"),
             #[cfg(feature = "msix")]
             Self::ZipTooLarge => write!(f, "MSIX archive exceeds 4 GiB ZIP32 limit"),
-            #[cfg(feature = "msix")]
-            Self::ReadingPackage => write!(f, "reading package"),
             #[cfg(feature = "msix")]
             Self::ReadingManifest => write!(f, "reading AppxManifest.xml"),
             #[cfg(feature = "msix")]
