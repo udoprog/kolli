@@ -2,6 +2,9 @@
 
 use std::io::{self, Write};
 
+use crate::Error;
+use crate::error::{Context, Message};
+
 const HEADER_LEN: usize = 110;
 const STRIPPED_HEADER_LEN: usize = 14;
 const MAGIC_NEWC: &[u8] = b"070701";
@@ -112,7 +115,7 @@ pub(crate) fn write_stripped_cpio<W: Write>(
 }
 
 /// Writes the CPIO `TRAILER!!!` entry.
-pub(crate) fn write_trailer<W: Write>(inner: W) -> io::Result<W> {
+pub(crate) fn write_trailer<W: Write>(inner: W) -> Result<W, Error> {
     EntryBuilder::new(TRAILER_NAME)
         .write_cpio(inner, 0)
         .finish()
@@ -136,30 +139,28 @@ impl<W: Write> EntryWriter<W> {
         Ok(())
     }
 
-    pub(crate) fn finish(mut self) -> io::Result<W> {
-        self.flush_header()?;
+    pub(crate) fn finish(mut self) -> Result<W, Error> {
+        self.flush_header().context(Message::WritingPayload)?;
 
         if self.written != self.file_size {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "CPIO entry expected {} bytes, got {}",
-                    self.file_size, self.written
-                ),
-            ));
+            return Err(Message::InvalidEntrySize {
+                expected: self.file_size,
+                actual: self.written,
+            }
+            .into());
         }
 
         let total = (self.header_size as u64)
             .checked_add(self.file_size)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "CPIO entry size overflow")
-            })?;
+            .context(Message::EntryTooLarge)?;
         let pad = pad_to_4(total);
         if pad > 0 {
-            self.inner.write_all(&[0u8; 4][..pad])?;
+            self.inner
+                .write_all(&[0u8; 4][..pad])
+                .context(Message::WritingPayload)?;
         }
 
-        self.inner.flush()?;
+        self.inner.flush().context(Message::WritingPayload)?;
         Ok(self.inner)
     }
 }

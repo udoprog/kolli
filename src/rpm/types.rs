@@ -1,5 +1,6 @@
 use super::constants::DependencyFlags;
-use super::error::Error;
+use crate::Error;
+use crate::error::Message;
 
 const FILE_TYPE_MASK: u16 = 0o170000;
 const REGULAR_FILE_TYPE: u16 = 0o100000;
@@ -47,35 +48,38 @@ pub(crate) fn reject_control_chars(field: &'static str, value: &str) -> Result<(
         .bytes()
         .any(|b| b.is_ascii_control() && b != b'\t' && b != b'\n')
     {
-        return Err(Error::InvalidControlChar {
+        return Err(Message::InvalidControlChar {
             field,
             value: value.to_owned(),
-        });
+        }
+        .into());
     }
     Ok(())
 }
 
 pub(crate) fn validate_name(value: &str) -> Result<(), Error> {
     if value.is_empty() {
-        return Err(Error::InvalidMetadata {
+        return Err(Message::InvalidMetadata {
             field: "name",
             value: value.to_owned(),
             reason: "must not be empty",
-        });
+        }
+        .into());
     }
     let first = value.as_bytes()[0];
     if !first.is_ascii_alphanumeric() && !ALLOWED_FIRSTCHARS_NAME.contains(&first) {
-        return Err(Error::InvalidMetadata {
+        return Err(Message::InvalidMetadata {
             field: "name",
             value: value.to_owned(),
             reason: "must start with an alphanumeric character, '_', or '%'",
-        });
+        }
+        .into());
     }
     if let Some(bad) = value
         .bytes()
         .find(|b| !b.is_ascii_alphanumeric() && !ALLOWED_CHARS_NAME.contains(b))
     {
-        return Err(Error::InvalidMetadata {
+        return Err(Message::InvalidMetadata {
             field: "name",
             value: value.to_owned(),
             reason: if bad.is_ascii_whitespace() {
@@ -83,28 +87,31 @@ pub(crate) fn validate_name(value: &str) -> Result<(), Error> {
             } else {
                 "contains invalid character"
             },
-        });
+        }
+        .into());
     }
     Ok(())
 }
 
 pub(crate) fn validate_version(field: &'static str, value: &str) -> Result<(), Error> {
     if value.is_empty() {
-        return Err(Error::InvalidMetadata {
+        return Err(Message::InvalidMetadata {
             field,
             value: value.to_owned(),
             reason: "must not be empty",
-        });
+        }
+        .into());
     }
     if value
         .bytes()
         .any(|b| !b.is_ascii_alphanumeric() && !ALLOWED_CHARS_VERSION_RELEASE.contains(&b))
     {
-        return Err(Error::InvalidMetadata {
+        return Err(Message::InvalidMetadata {
             field,
             value: value.to_owned(),
             reason: "contains invalid character",
-        });
+        }
+        .into());
     }
     Ok(())
 }

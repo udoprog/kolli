@@ -84,6 +84,14 @@
 #![warn(unreachable_pub)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+// Only the formats construct errors.
+#[cfg_attr(
+    not(any(feature = "deb", feature = "msi", feature = "msix", feature = "rpm")),
+    allow(dead_code)
+)]
+mod error;
+pub use self::error::Error;
+
 #[cfg(feature = "deb")]
 #[cfg_attr(docsrs, doc(cfg(feature = "deb")))]
 pub mod deb;

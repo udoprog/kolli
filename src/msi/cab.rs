@@ -1,6 +1,7 @@
 //! Minimal Microsoft Cabinet (MS-CAB) archive writer (`COMP_TYPE_NONE`).
 
-use super::error::Error;
+use crate::Error;
+use crate::error::{Context, Message};
 
 const CFHEADER_SIZE: usize = 36;
 const CFFOLDER_SIZE: usize = 8;
@@ -17,8 +18,8 @@ pub(crate) fn build(files: &[CabFile<'_>]) -> Result<Vec<u8>, Error> {
     let mut file_entries = Vec::new();
 
     for file in files {
-        let uoff = u32::try_from(folder_data.len()).map_err(|_| Error::ArchiveTooLarge)?;
-        let cb_file = u32::try_from(file.data.len()).map_err(|_| Error::ArchiveTooLarge)?;
+        let uoff = u32::try_from(folder_data.len()).context(Message::CabinetTooLarge)?;
+        let cb_file = u32::try_from(file.data.len()).context(Message::CabinetTooLarge)?;
         folder_data.extend_from_slice(file.data);
 
         // CFFILE (16 bytes + NUL-terminated name)
@@ -45,16 +46,18 @@ pub(crate) fn build(files: &[CabFile<'_>]) -> Result<Vec<u8>, Error> {
         cfdata_bytes.extend_from_slice(&csum.to_le_bytes());
         cfdata_bytes.extend_from_slice(&header_tail);
         cfdata_bytes.extend_from_slice(chunk);
-        cfdata_count = cfdata_count.checked_add(1).ok_or(Error::ArchiveTooLarge)?;
+        cfdata_count = cfdata_count
+            .checked_add(1)
+            .context(Message::CabinetTooLarge)?;
     }
 
     let coff_files = (CFHEADER_SIZE + CFFOLDER_SIZE) as u32;
     let coff_cab_start = coff_files
-        .checked_add(u32::try_from(file_entries.len()).map_err(|_| Error::ArchiveTooLarge)?)
-        .ok_or(Error::ArchiveTooLarge)?;
+        .checked_add(u32::try_from(file_entries.len()).context(Message::CabinetTooLarge)?)
+        .context(Message::CabinetTooLarge)?;
     let cb_cabinet = coff_cab_start
-        .checked_add(u32::try_from(cfdata_bytes.len()).map_err(|_| Error::ArchiveTooLarge)?)
-        .ok_or(Error::ArchiveTooLarge)?;
+        .checked_add(u32::try_from(cfdata_bytes.len()).context(Message::CabinetTooLarge)?)
+        .context(Message::CabinetTooLarge)?;
 
     let mut out = Vec::with_capacity(cb_cabinet as usize);
 

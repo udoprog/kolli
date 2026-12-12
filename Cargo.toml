@@ -38,7 +38,6 @@ relative-path = "2.0.3"
 sha1 = { version = "0.11", optional = true }
 sha2 = { version = "0.11", optional = true }
 tar = { version = "0.4.40", optional = true }
-thiserror = "2.0.9"
 zip = { version = "9.1.3", default-features = false, features = ["deflate"], optional = true }
 
 [dev-dependencies]

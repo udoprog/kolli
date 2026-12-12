@@ -2,9 +2,7 @@
 //! mini-streams (< 4096 bytes), FAT, DIFAT chaining, and a balanced RB-tree directory.
 
 use std::cmp::Ordering;
-use std::io::Write;
-
-use super::error::Error;
+use std::io::{self, Write};
 
 const CFB_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 const SECTOR_SIZE: usize = 512;
@@ -63,7 +61,7 @@ pub(crate) fn write_cfb(
     out: &mut impl Write,
     root_clsid: [u8; 16],
     mut streams: Vec<Stream>,
-) -> Result<(), Error> {
+) -> io::Result<()> {
     // Sort streams in MS-CFB directory order (UTF-16 length, then case-insensitive UTF-16).
     streams.sort_by(|a, b| {
         let au: Vec<u16> = a.name.encode_utf16().collect();

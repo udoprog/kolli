@@ -11,8 +11,9 @@ use sha2::{Digest as _, Sha256};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-use super::error::Error;
 use super::png;
+use crate::Error;
+use crate::error::{Context, Message};
 
 /// MSIX block map chunk size (64 KiB).
 const BLOCK_SIZE: usize = 65_536;
@@ -88,7 +89,10 @@ impl FileBuilder {
 
     /// Read the file contents from a path on disk.
     pub fn from_path(&mut self, path: impl AsRef<Path>) -> Result<&mut Self, Error> {
-        self.contents = fs::read(path.as_ref())?;
+        let path = path.as_ref();
+        self.contents = fs::read(path).with_context(|| Message::ReadingFile {
+            path: path.to_owned(),
+        })?;
         Ok(self)
     }
 }
@@ -216,11 +220,12 @@ impl Builder {
         let base_publisher = match self.publisher {
             Some(p) => {
                 if p.trim().is_empty() {
-                    return Err(Error::InvalidMetadata {
+                    return Err(Message::InvalidMetadata {
                         field: "publisher",
                         value: p,
                         reason: "must not be empty",
-                    });
+                    }
+                    .into());
                 }
                 p
             }
@@ -245,22 +250,25 @@ impl Builder {
             let norm = file.path.normalize();
             let raw = norm.as_str().trim_start_matches('/');
             if raw.is_empty() || raw.starts_with("..") {
-                return Err(Error::InvalidDestinationPath {
+                return Err(Message::InvalidDestinationPath {
                     path: file.path.into_string(),
-                    reason: "invalid relative path".to_owned(),
-                });
+                    reason: "invalid relative path",
+                }
+                .into());
             }
             if is_reserved_path(raw) {
-                return Err(Error::InvalidDestinationPath {
+                return Err(Message::InvalidDestinationPath {
                     path: raw.to_owned(),
-                    reason: "reserved MSIX metadata path".to_owned(),
-                });
+                    reason: "reserved MSIX metadata path",
+                }
+                .into());
             }
             if payload.insert(raw.to_owned(), file.contents).is_some() {
-                return Err(Error::InvalidDestinationPath {
+                return Err(Message::InvalidDestinationPath {
                     path: raw.to_owned(),
-                    reason: "duplicate file entry".to_owned(),
-                });
+                    reason: "duplicate file entry",
+                }
+                .into());
             }
             if file.is_binary {
                 binaries.push(raw.to_owned());
@@ -304,18 +312,14 @@ impl Builder {
                                    data: &[u8]|
          -> Result<BlockMapEntry, Error> {
             let lfh_start = prev_end;
-            zip.start_file(path, stored_opts)?;
-            let data_start = zip
-                .get_ref()
-                .expect("stored zip writer exposes underlying cursor")
-                .position();
-            let lfh_size =
-                u32::try_from(data_start - lfh_start).map_err(|_| Error::ArchiveTooLarge)?;
-            zip.write_all(data)?;
-            prev_end = zip
-                .get_ref()
-                .expect("stored zip writer exposes underlying cursor")
-                .position();
+            let adding = || Message::AddingEntry {
+                path: path.to_owned(),
+            };
+            zip.start_file(path, stored_opts).with_context(adding)?;
+            let data_start = zip.get_ref().with_context(adding)?.position();
+            let lfh_size = u32::try_from(data_start - lfh_start).context(Message::ZipTooLarge)?;
+            zip.write_all(data).with_context(adding)?;
+            prev_end = zip.get_ref().with_context(adding)?.position();
 
             let blocks = data
                 .chunks(BLOCK_SIZE)
@@ -328,6 +332,14 @@ impl Builder {
                 lfh_size,
                 blocks,
             })
+        };
+
+        let add_deflated = |zip: &mut ZipWriter<Cursor<Vec<u8>>>, path: &str, data: &str| {
+            let adding = || Message::AddingEntry {
+                path: path.to_owned(),
+            };
+            zip.start_file(path, deflated_opts).with_context(adding)?;
+            zip.write_all(data.as_bytes()).with_context(adding)
         };
 
         // Write payload files first.
@@ -347,16 +359,14 @@ impl Builder {
 
         // Write AppxBlockMap.xml and [Content_Types].xml (excluded from AppxBlockMap.xml).
         let blockmap_xml = build_blockmap_xml(&blockmap_entries);
-        zip.start_file("AppxBlockMap.xml", deflated_opts)?;
-        zip.write_all(blockmap_xml.as_bytes())?;
+        add_deflated(&mut zip, "AppxBlockMap.xml", &blockmap_xml)?;
 
         let content_types_xml = build_content_types_xml(&extensions);
-        zip.start_file("[Content_Types].xml", deflated_opts)?;
-        zip.write_all(content_types_xml.as_bytes())?;
+        add_deflated(&mut zip, "[Content_Types].xml", &content_types_xml)?;
 
-        let cursor = zip.finish()?;
-        out.write_all(&cursor.into_inner())?;
-        Ok(())
+        let cursor = zip.finish().context(Message::FinishingZip)?;
+        out.write_all(&cursor.into_inner())
+            .context(Message::WritingPackage)
     }
 }
 
@@ -369,28 +379,31 @@ struct BlockMapEntry {
 
 fn validate_identity_name(name: &str) -> Result<(), Error> {
     if name.len() < 3 || name.len() > 50 {
-        return Err(Error::InvalidMetadata {
+        return Err(Message::InvalidMetadata {
             field: "name",
             value: name.to_owned(),
             reason: "MSIX Identity Name must be between 3 and 50 characters",
-        });
+        }
+        .into());
     }
     if name.starts_with('.') || name.ends_with('.') || name.contains("..") {
-        return Err(Error::InvalidMetadata {
+        return Err(Message::InvalidMetadata {
             field: "name",
             value: name.to_owned(),
             reason: "MSIX Identity Name must not start/end with `.` or contain `..`",
-        });
+        }
+        .into());
     }
     if !name
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
     {
-        return Err(Error::InvalidMetadata {
+        return Err(Message::InvalidMetadata {
             field: "name",
             value: name.to_owned(),
             reason: "MSIX Identity Name may only contain ASCII letters, digits, `.` and `-`",
-        });
+        }
+        .into());
     }
     Ok(())
 }
@@ -398,19 +411,22 @@ fn validate_identity_name(name: &str) -> Result<(), Error> {
 fn normalize_version(version: &str) -> Result<String, Error> {
     let parts: Vec<&str> = version.split('.').collect();
     if parts.len() != 3 && parts.len() != 4 {
-        return Err(Error::InvalidMetadata {
+        return Err(Message::InvalidMetadata {
             field: "version",
             value: version.to_owned(),
             reason: "expected 3 or 4 numeric dot-separated components",
-        });
+        }
+        .into());
     }
     let mut nums = [0u16; 4];
     for (i, part) in parts.iter().enumerate() {
-        nums[i] = part.parse::<u16>().map_err(|_| Error::InvalidMetadata {
-            field: "version",
-            value: version.to_owned(),
-            reason: "each version component must be an integer in 0..=65535",
-        })?;
+        nums[i] = part
+            .parse::<u16>()
+            .with_context(|| Message::InvalidMetadata {
+                field: "version",
+                value: version.to_owned(),
+                reason: "each version component must be an integer in 0..=65535",
+            })?;
     }
     Ok(format!("{}.{}.{}.{}", nums[0], nums[1], nums[2], nums[3]))
 }
@@ -760,18 +776,18 @@ mod tests {
 
         let bad_name = Builder::new("ab", Architecture::X64);
         assert!(matches!(
-            bad_name.write_to(Vec::new()),
-            Err(Error::InvalidMetadata { field: "name", .. })
+            bad_name.write_to(Vec::new()).unwrap_err().message(),
+            Message::InvalidMetadata { field: "name", .. }
         ));
 
         let mut bad_ver = Builder::new("valid-app", Architecture::X64);
         bad_ver.version("1.2");
         assert!(matches!(
-            bad_ver.write_to(Vec::new()),
-            Err(Error::InvalidMetadata {
+            bad_ver.write_to(Vec::new()).unwrap_err().message(),
+            Message::InvalidMetadata {
                 field: "version",
                 ..
-            })
+            }
         ));
 
         let mut reserved = Builder::new("valid-app", Architecture::X64);
@@ -779,8 +795,8 @@ mod tests {
             .insert_file(RelativePath::new("AppxManifest.xml"))
             .contents(b"x".to_vec());
         assert!(matches!(
-            reserved.write_to(Vec::new()),
-            Err(Error::InvalidDestinationPath { .. })
+            reserved.write_to(Vec::new()).unwrap_err().message(),
+            Message::InvalidDestinationPath { .. }
         ));
     }
 }

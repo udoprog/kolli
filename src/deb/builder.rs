@@ -1,11 +1,13 @@
 use std::collections::BTreeSet;
 use std::fmt;
-use std::io::{Cursor, Write};
+use std::io::{self, Cursor, Write};
 use std::time::SystemTime;
 
 use relative_path::{RelativePath, RelativePathBuf};
 
-use super::{Architecture, Error};
+use super::Architecture;
+use crate::Error;
+use crate::error::{Context, Message};
 
 /// Default mode for regular files (`-rw-r--r--`).
 const DEFAULT_FILE_MODE: u32 = 0o100644;
@@ -77,15 +79,24 @@ impl Builder {
         let header = ar::Header::new(b"debian-binary".to_vec(), contents.len() as u64);
 
         let mut builder = ar::Builder::new(out);
-        builder.append(&header, Cursor::new(&contents))?;
+        builder
+            .append(&header, Cursor::new(&contents))
+            .context(Message::WritingPackage)?;
 
-        let control = self.control.build(&self.data.files)?;
+        let control = self
+            .control
+            .build(&self.data.files)
+            .context(Message::BuildingControlArchive)?;
         let header = ar::Header::new(b"control.tar.xz".to_vec(), control.len() as u64);
-        builder.append(&header, Cursor::new(&control))?;
+        builder
+            .append(&header, Cursor::new(&control))
+            .context(Message::WritingPackage)?;
 
         let data = self.data.build()?;
         let header = ar::Header::new(b"data.tar.xz".to_vec(), data.len() as u64);
-        builder.append(&header, Cursor::new(&data))?;
+        builder
+            .append(&header, Cursor::new(&data))
+            .context(Message::WritingPackage)?;
 
         Ok(())
     }
@@ -113,7 +124,7 @@ impl ControlBuilder {
         }
     }
 
-    fn control(&self, files: &[FileBuilder]) -> Result<Vec<u8>, Error> {
+    fn control(&self, files: &[FileBuilder]) -> io::Result<Vec<u8>> {
         let mut o = Vec::new();
 
         writeln!(o, "Package: {}", self.name)?;
@@ -155,7 +166,7 @@ impl ControlBuilder {
         Ok(o)
     }
 
-    fn md5sums(&self, files: &[FileBuilder]) -> Result<Vec<u8>, Error> {
+    fn md5sums(&self, files: &[FileBuilder]) -> io::Result<Vec<u8>> {
         let mut o = Vec::new();
 
         for file in files {
@@ -166,11 +177,11 @@ impl ControlBuilder {
         Ok(o)
     }
 
-    fn conffiles(&self) -> Result<Vec<u8>, Error> {
+    fn conffiles(&self) -> io::Result<Vec<u8>> {
         Ok(Vec::new())
     }
 
-    fn shlibs(&self) -> Result<Vec<u8>, Error> {
+    fn shlibs(&self) -> io::Result<Vec<u8>> {
         Ok(Vec::new())
     }
 
@@ -178,7 +189,7 @@ impl ControlBuilder {
         builder: &mut tar::Builder<liblzma::write::XzEncoder<Vec<u8>>>,
         path: &str,
         bytes: &[u8],
-    ) -> Result<(), Error> {
+    ) -> io::Result<()> {
         let mut header = tar::Header::new_gnu();
         header.set_path(path)?;
         header.set_size(bytes.len() as u64);
@@ -191,7 +202,7 @@ impl ControlBuilder {
         Ok(())
     }
 
-    fn build(self, files: &[FileBuilder]) -> Result<Vec<u8>, Error> {
+    fn build(self, files: &[FileBuilder]) -> io::Result<Vec<u8>> {
         let compression = liblzma::write::XzEncoder::new(Vec::new(), 9);
         let mut builder = tar::Builder::new(compression);
 
@@ -207,7 +218,7 @@ impl ControlBuilder {
         let shlibs = self.shlibs()?;
         Self::append_control_file(&mut builder, "shlibs", &shlibs)?;
 
-        Ok(builder.into_inner()?.finish()?)
+        builder.into_inner()?.finish()
     }
 }
 
@@ -242,7 +253,10 @@ impl DataBuilder {
         for dir in &dirs {
             let mut header = tar::Header::new_gnu();
             header.set_entry_type(tar::EntryType::Directory);
-            header.set_path(dir.as_str())?;
+            let adding = || Message::AddingEntry {
+                path: dir.to_string(),
+            };
+            header.set_path(dir.as_str()).with_context(adding)?;
 
             header.set_size(0);
             header.set_mode(DEFAULT_DIR_MODE);
@@ -250,12 +264,17 @@ impl DataBuilder {
             header.set_uid(0);
             header.set_gid(0);
             header.set_cksum();
-            builder.append(&header, Cursor::new(&[]))?;
+            builder
+                .append(&header, Cursor::new(&[]))
+                .with_context(adding)?;
         }
 
         for file in &self.files {
             let mut header = tar::Header::new_gnu();
-            header.set_path(file.path.as_str())?;
+            let adding = || Message::AddingEntry {
+                path: file.path.to_string(),
+            };
+            header.set_path(file.path.as_str()).with_context(adding)?;
 
             header.set_size(file.contents.len() as u64);
             header.set_mode(file.mode);
@@ -263,10 +282,15 @@ impl DataBuilder {
             header.set_uid(file.uid);
             header.set_gid(file.gid);
             header.set_cksum();
-            builder.append(&header, Cursor::new(&file.contents))?;
+            builder
+                .append(&header, Cursor::new(&file.contents))
+                .with_context(adding)?;
         }
 
-        Ok(builder.into_inner()?.finish()?)
+        builder
+            .into_inner()
+            .and_then(|encoder| encoder.finish())
+            .context(Message::BuildingDataArchive)
     }
 }
 
@@ -305,7 +329,7 @@ impl FileBuilder {
     pub fn mtime(&mut self, time: SystemTime) -> Result<&mut Self, Error> {
         let mtime = time
             .duration_since(SystemTime::UNIX_EPOCH)
-            .map_err(|_| Error::TimestampOutOfRange)?
+            .context(Message::TimestampBeforeEpoch)?
             .as_secs();
         self.mtime = mtime;
         Ok(self)
@@ -320,13 +344,17 @@ impl FileBuilder {
     /// Read the file contents (and default mtime) from a path on disk.
     pub fn from_path(&mut self, path: impl AsRef<std::path::Path>) -> Result<&mut Self, Error> {
         let path = path.as_ref();
-        let metadata = std::fs::metadata(path)?;
+        let metadata = std::fs::metadata(path).with_context(|| Message::ReadingFileMetadata {
+            path: path.to_owned(),
+        })?;
         if self.mtime == 0
             && let Ok(modified) = metadata.modified()
         {
             self.mtime(modified)?;
         }
-        self.contents = std::fs::read(path)?;
+        self.contents = std::fs::read(path).with_context(|| Message::ReadingFile {
+            path: path.to_owned(),
+        })?;
         Ok(self)
     }
 }
@@ -374,12 +402,14 @@ impl fmt::Display for DependsBuilder {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::io::{Cursor, Read};
+    use std::error::Error as _;
+    use std::io::{self, Cursor, Read};
     use std::time::{Duration, SystemTime};
 
     use relative_path::RelativePath;
 
     use super::{Architecture, Builder};
+    use crate::error::Message;
 
     fn read_tar_xz(bytes: &[u8]) -> BTreeMap<String, (u32, u64, Vec<u8>)> {
         let decoder = liblzma::read::XzDecoder::new(Cursor::new(bytes));
@@ -576,5 +606,28 @@ mod tests {
         assert_eq!(data_entries["usr/bin/run.sh"].0, 0o100755);
         assert!(data_entries["usr/bin/run.sh"].1 > 0);
         assert_eq!(data_entries["usr/bin/run.sh"].2, b"#!/bin/sh\necho ok\n");
+    }
+
+    #[test]
+    fn errors_say_what_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing");
+        let mut builder = Builder::new("hello", Architecture::Amd64);
+        let file = builder.insert_file(RelativePath::new("a"));
+
+        let error = file.from_path(&path).err().unwrap();
+        assert!(matches!(
+            error.message(),
+            Message::ReadingFileMetadata { path: p } if *p == path
+        ));
+        let source = error.source().unwrap();
+        let source = source.downcast_ref::<io::Error>().unwrap();
+        assert_eq!(source.kind(), io::ErrorKind::NotFound);
+
+        let error = file
+            .mtime(SystemTime::UNIX_EPOCH - Duration::from_secs(1))
+            .err()
+            .unwrap();
+        assert!(matches!(error.message(), Message::TimestampBeforeEpoch));
     }
 }

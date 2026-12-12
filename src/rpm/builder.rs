@@ -12,12 +12,13 @@ use sha2::{Digest as _, Sha256};
 
 use super::constants::*;
 use super::cpio;
-use super::error::Error;
 use super::header::{Header, IndexData, IndexEntry, Lead, encode_hex};
 use super::types::{
     DEFAULT_FILE_MODE, Dependency, arch_to_isa, is_regular_mode, normalize_path,
     reject_control_chars, validate_name, validate_version,
 };
+use crate::Error;
+use crate::error::{Context, Message};
 
 /// Supported payload compression formats.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -35,16 +36,22 @@ enum ContentSource {
 }
 
 impl ContentSource {
-    fn size(&self) -> io::Result<u64> {
+    fn size(&self) -> Result<u64, Error> {
         match self {
-            Self::Path(path) => fs::metadata(path).map(|m| m.len()),
+            Self::Path(path) => fs::metadata(path)
+                .map(|m| m.len())
+                .with_context(|| Message::ReadingFileMetadata { path: path.clone() }),
             Self::Raw(bytes) => Ok(bytes.len() as u64),
         }
     }
 
-    fn open(&self) -> io::Result<Box<dyn BufRead + '_>> {
+    fn open(&self) -> Result<Box<dyn BufRead + '_>, Error> {
         match self {
-            Self::Path(path) => Ok(Box::new(BufReader::new(File::open(path)?))),
+            Self::Path(path) => {
+                let file = File::open(path)
+                    .with_context(|| Message::ReadingFile { path: path.clone() })?;
+                Ok(Box::new(BufReader::new(file)))
+            }
             Self::Raw(bytes) => Ok(Box::new(Cursor::new(bytes.as_slice()))),
         }
     }
@@ -82,7 +89,10 @@ impl FileBuilder {
     /// Read the file contents (and default mtime/permissions) from a path on disk.
     pub fn from_path(&mut self, path: impl AsRef<Path>) -> Result<&mut Self, Error> {
         let path = path.as_ref();
-        let metadata = fs::metadata(path)?;
+        let reading = || Message::ReadingFileMetadata {
+            path: path.to_owned(),
+        };
+        let metadata = fs::metadata(path).with_context(reading)?;
 
         #[cfg(unix)]
         if self.use_default_permissions {
@@ -92,7 +102,8 @@ impl FileBuilder {
         }
 
         if self.mtime.is_none() {
-            self.mtime = Some(system_time_to_u32(metadata.modified()?)?);
+            let modified = metadata.modified().with_context(reading)?;
+            self.mtime = Some(system_time_to_u32(modified)?);
         }
 
         self.source = ContentSource::Path(path.to_path_buf());
@@ -268,9 +279,9 @@ impl<W: Write> Write for Sha256Writer<W> {
 fn system_time_to_u32(time: SystemTime) -> Result<u32, Error> {
     let secs = time
         .duration_since(SystemTime::UNIX_EPOCH)
-        .map_err(|_| Error::TimestampOutOfRange)?
+        .context(Message::TimestampOutOfRange)?
         .as_secs();
-    u32::try_from(secs).map_err(|_| Error::TimestampOutOfRange)
+    u32::try_from(secs).context(Message::TimestampOutOfRange)
 }
 
 fn now_u32() -> u32 {
@@ -408,7 +419,7 @@ impl Builder {
 
         for file in self.files {
             if !is_regular_mode(file.mode) {
-                return Err(Error::InvalidFileMode { mode: file.mode });
+                return Err(Message::InvalidFileMode { mode: file.mode }.into());
             }
 
             let raw = file.path.as_str();
@@ -419,29 +430,33 @@ impl Builder {
             };
 
             if dest == "/" || dest == "./" {
-                return Err(Error::InvalidDestinationPath {
+                return Err(Message::InvalidDestinationPath {
                     path: dest,
                     reason: "cannot package the root directory itself",
-                });
+                }
+                .into());
             }
             if Path::new(&dest)
                 .components()
                 .any(|c| matches!(c, Component::ParentDir))
             {
-                return Err(Error::InvalidDestinationPath {
+                return Err(Message::InvalidDestinationPath {
                     path: dest,
                     reason: "path contains a `..` component",
-                });
+                }
+                .into());
             }
 
             let normalized = normalize_path(&dest);
             reject_control_chars("file path", &normalized)?;
 
             let pb = PathBuf::from(&normalized);
-            let parent = pb.parent().ok_or_else(|| Error::InvalidDestinationPath {
-                path: normalized.clone(),
-                reason: "no parent directory found",
-            })?;
+            let parent = pb
+                .parent()
+                .with_context(|| Message::InvalidDestinationPath {
+                    path: normalized.clone(),
+                    reason: "no parent directory found",
+                })?;
 
             let root_child = matches!(parent.to_str(), Some("/" | "."));
             let (cpio_path, dir) = if normalized.starts_with('.') {
@@ -461,15 +476,16 @@ impl Builder {
             };
 
             if files.contains_key(&cpio_path) {
-                return Err(Error::InvalidDestinationPath {
+                return Err(Message::InvalidDestinationPath {
                     path: normalized,
                     reason: "duplicate file entry",
-                });
+                }
+                .into());
             }
 
             let base_name = pb
                 .file_name()
-                .ok_or(Error::InvalidDestinationPath {
+                .context(Message::InvalidDestinationPath {
                     path: normalized,
                     reason: "missing file name",
                 })?
@@ -517,6 +533,9 @@ impl Builder {
         let uses_large_files = combined_file_sizes > u64::from(u32::MAX);
 
         for (idx, (cpio_path, entry)) in files.iter().enumerate() {
+            let adding = || Message::AddingEntry {
+                path: cpio_path.clone(),
+            };
             let file_size = entry.source.size()?;
             let ino = (idx + 1) as u32;
             let mtime = match self.source_date {
@@ -545,7 +564,7 @@ impl Builder {
             base_names.push(entry.base_name.clone());
 
             let mut file_hasher = Sha256Writer::new(io::sink());
-            io::copy(&mut entry.source.open()?, &mut file_hasher)?;
+            io::copy(&mut entry.source.open()?, &mut file_hasher).with_context(adding)?;
             file_hashes.push(file_hasher.into_hex());
 
             let mut writer = if !uses_large_files {
@@ -558,15 +577,15 @@ impl Builder {
                 cpio::write_stripped_cpio(&mut archive, idx as u32, file_size)
             };
             if file_size > 0 {
-                io::copy(&mut entry.source.open()?, &mut writer)?;
+                io::copy(&mut entry.source.open()?, &mut writer).with_context(adding)?;
             }
-            writer.finish()?;
+            writer.finish().with_context(adding)?;
         }
 
         cpio::write_trailer(&mut archive)?;
 
         let raw_archive_sha256 = archive.into_hex();
-        let payload = compressor.finish()?;
+        let payload = compressor.finish().context(Message::WritingPayload)?;
         let payload_sha256 = encode_hex(&Sha256::digest(&payload));
 
         let evr = format!("{}-{}", self.version, self.release);
@@ -731,16 +750,20 @@ impl Builder {
         let header = Header::from_entries(records, RPMTAG_HEADERIMMUTABLE);
 
         let mut header_bytes = Vec::new();
-        header.write(&mut header_bytes)?;
+        header
+            .write(&mut header_bytes)
+            .context(Message::BuildingHeader)?;
 
         let signature =
             Header::build_v4_signature(&header_bytes, payload.len(), self.reserved_space);
 
-        lead.write(&mut out)?;
-        signature.write_signature(&mut out)?;
-        out.write_all(&header_bytes)?;
-        out.write_all(&payload)?;
-        Ok(())
+        lead.write(&mut out).context(Message::WritingPackage)?;
+        signature
+            .write_signature(&mut out)
+            .context(Message::WritingPackage)?;
+        out.write_all(&header_bytes)
+            .context(Message::WritingPackage)?;
+        out.write_all(&payload).context(Message::WritingPackage)
     }
 }
 
@@ -1149,28 +1172,28 @@ mod tests {
         let mut bad_name = Builder::new("-bad", "x86_64");
         bad_name.version("1.0");
         assert!(matches!(
-            bad_name.write_to(Vec::new()),
-            Err(Error::InvalidMetadata { field: "name", .. })
+            bad_name.write_to(Vec::new()).unwrap_err().message(),
+            Message::InvalidMetadata { field: "name", .. }
         ));
 
         let mut bad_ver = Builder::new("good", "x86_64");
         bad_ver.version("1.0-beta");
         assert!(matches!(
-            bad_ver.write_to(Vec::new()),
-            Err(Error::InvalidMetadata {
+            bad_ver.write_to(Vec::new()).unwrap_err().message(),
+            Message::InvalidMetadata {
                 field: "version",
                 ..
-            })
+            }
         ));
 
         let mut bad_ctrl = Builder::new("good", "x86_64");
         bad_ctrl.version("1.0").license("MIT\x07");
         assert!(matches!(
-            bad_ctrl.write_to(Vec::new()),
-            Err(Error::InvalidControlChar {
+            bad_ctrl.write_to(Vec::new()).unwrap_err().message(),
+            Message::InvalidControlChar {
                 field: "license",
                 ..
-            })
+            }
         ));
 
         let mut bad_parent = Builder::new("good", "x86_64");
@@ -1179,8 +1202,8 @@ mod tests {
             .insert_file(RelativePath::new("usr/../etc/a"))
             .contents(b"a".to_vec());
         assert!(matches!(
-            bad_parent.write_to(Vec::new()),
-            Err(Error::InvalidDestinationPath { .. })
+            bad_parent.write_to(Vec::new()).unwrap_err().message(),
+            Message::InvalidDestinationPath { .. }
         ));
 
         let mut dup = Builder::new("good", "x86_64");
@@ -1190,8 +1213,8 @@ mod tests {
         dup.insert_file(RelativePath::new("usr/bin/a"))
             .contents(b"b".to_vec());
         assert!(matches!(
-            dup.write_to(Vec::new()),
-            Err(Error::InvalidDestinationPath { .. })
+            dup.write_to(Vec::new()).unwrap_err().message(),
+            Message::InvalidDestinationPath { .. }
         ));
     }
 }

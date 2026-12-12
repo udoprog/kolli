@@ -1,10 +1,9 @@
-use std::io::Write;
+use std::io::{self, Write};
 
 use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
 
 use super::constants::*;
-use super::error::Error;
 
 /// Legacy 96-byte RPM lead section.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,7 +38,7 @@ impl Lead {
         }
     }
 
-    pub(crate) fn write(&self, out: &mut impl Write) -> Result<(), Error> {
+    pub(crate) fn write(&self, out: &mut impl Write) -> io::Result<()> {
         out.write_all(&self.magic)?;
         out.write_all(&[self.major, self.minor])?;
         out.write_all(&self.package_type.to_be_bytes())?;
@@ -131,7 +130,7 @@ impl Header {
         Self::from_entries(entries, HEADER_SIGNATURES)
     }
 
-    pub(crate) fn write(&self, out: &mut impl Write) -> Result<(), Error> {
+    pub(crate) fn write(&self, out: &mut impl Write) -> io::Result<()> {
         out.write_all(&HEADER_MAGIC)?;
         out.write_all(&[1u8])?; // header version 1
         out.write_all(&[0u8; 4])?; // reserved
@@ -147,7 +146,7 @@ impl Header {
     }
 
     /// Write a signature header followed by 8-byte alignment padding.
-    pub(crate) fn write_signature(&self, out: &mut impl Write) -> Result<(), Error> {
+    pub(crate) fn write_signature(&self, out: &mut impl Write) -> io::Result<()> {
         self.write(out)?;
         let padding = ((8 - (self.data_section_size % 8)) % 8) as usize;
         if padding > 0 {
@@ -199,7 +198,7 @@ impl IndexEntry {
         }
     }
 
-    pub(crate) fn write_index(&self, out: &mut impl Write) -> Result<(), Error> {
+    pub(crate) fn write_index(&self, out: &mut impl Write) -> io::Result<()> {
         out.write_all(&self.tag.to_be_bytes())?;
         out.write_all(&self.data.type_as_u32().to_be_bytes())?;
         out.write_all(&self.offset.to_be_bytes())?;

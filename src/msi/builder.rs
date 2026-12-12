@@ -9,11 +9,12 @@ use sha2::{Digest as _, Sha256};
 
 use super::cab::{self, CabFile};
 use super::cfb::{self, INSTALLER_CLSID, Stream};
-use super::error::Error;
 use super::streamname::{self, SUMMARY_INFO_STREAM_NAME};
 use super::stringpool::StringPool;
 use super::summary::SummaryInfo;
 use super::table::{Column, Table, Value};
+use crate::Error;
+use crate::error::{Context, Message};
 
 /// Target Windows architecture of an MSI installer.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -82,7 +83,10 @@ impl FileBuilder {
 
     /// Read the file contents from a path on disk.
     pub fn from_path(&mut self, path: impl AsRef<Path>) -> Result<&mut Self, Error> {
-        self.contents = fs::read(path.as_ref())?;
+        let path = path.as_ref();
+        self.contents = fs::read(path).with_context(|| Message::ReadingFile {
+            path: path.to_owned(),
+        })?;
         Ok(self)
     }
 }
@@ -167,18 +171,20 @@ impl Builder {
         O: Write,
     {
         if self.name.is_empty() {
-            return Err(Error::InvalidMetadata {
+            return Err(Message::InvalidMetadata {
                 field: "name",
                 value: self.name,
                 reason: "must not be empty",
-            });
+            }
+            .into());
         }
         if self.version.is_empty() {
-            return Err(Error::InvalidMetadata {
+            return Err(Message::InvalidMetadata {
                 field: "version",
                 value: self.version,
                 reason: "must not be empty",
-            });
+            }
+            .into());
         }
 
         let upgrade_code = self
@@ -298,22 +304,24 @@ impl Builder {
             let norm = file.path.normalize();
             let raw = norm.as_str().trim_start_matches('/');
             if raw.is_empty() || raw.starts_with("..") {
-                return Err(Error::InvalidDestinationPath {
+                return Err(Message::InvalidDestinationPath {
                     path: file.path.into_string(),
                     reason: "invalid relative path",
-                });
+                }
+                .into());
             }
             if seen_paths.insert(raw.to_owned(), ()).is_some() {
-                return Err(Error::InvalidDestinationPath {
+                return Err(Message::InvalidDestinationPath {
                     path: raw.to_owned(),
                     reason: "duplicate file entry",
-                });
+                }
+                .into());
             }
 
             let rel = RelativePath::new(raw);
             let file_name = rel
                 .file_name()
-                .ok_or_else(|| Error::InvalidDestinationPath {
+                .with_context(|| Message::InvalidDestinationPath {
                     path: raw.to_owned(),
                     reason: "missing file name",
                 })?;
@@ -350,8 +358,7 @@ impl Builder {
             let file_id = format!("FILE_{seq}");
             let comp_id = format!("COMP_{seq}");
             let comp_guid = deterministic_guid(&["component", &self.name, raw]);
-            let file_size =
-                i32::try_from(file.contents.len()).map_err(|_| Error::ArchiveTooLarge)?;
+            let file_size = i32::try_from(file.contents.len()).context(Message::CabinetTooLarge)?;
 
             component_table.add_row(vec![
                 Value::from(comp_id.clone()),
@@ -549,7 +556,7 @@ impl Builder {
             });
         }
 
-        cfb::write_cfb(&mut out, INSTALLER_CLSID, streams)
+        cfb::write_cfb(&mut out, INSTALLER_CLSID, streams).context(Message::WritingPackage)
     }
 }
 
@@ -950,8 +957,8 @@ mod tests {
 
         let bad = Builder::new("", Architecture::X64);
         assert!(matches!(
-            bad.write_to(Vec::new()),
-            Err(Error::InvalidMetadata { field: "name", .. })
+            bad.write_to(Vec::new()).unwrap_err().message(),
+            Message::InvalidMetadata { field: "name", .. }
         ));
 
         let mut dup = Builder::new("dup", Architecture::X64);
@@ -960,8 +967,8 @@ mod tests {
         dup.insert_file(RelativePath::new("bin/a.exe"))
             .contents(b"2".to_vec());
         assert!(matches!(
-            dup.write_to(Vec::new()),
-            Err(Error::InvalidDestinationPath { .. })
+            dup.write_to(Vec::new()).unwrap_err().message(),
+            Message::InvalidDestinationPath { .. }
         ));
     }
 }
