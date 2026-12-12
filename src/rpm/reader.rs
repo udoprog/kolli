@@ -99,16 +99,19 @@ where
 {
     /// Open a package and read its metadata.
     pub fn new(mut input: R) -> Result<Self, Error> {
-        // Everything else in the lead is obsolete.
-        let mut lead = [0; 96];
-        let (magic, rest) = lead.split_at_mut(RPM_MAGIC.len());
-        input.read_exact(magic).context(Message::ReadingPackage)?;
+        let mut magic = [0; 4];
+        input
+            .read_exact(&mut magic)
+            .context(Message::ReadingPackage)?;
 
         if magic != RPM_MAGIC {
             return Err(invalid("not an RPM package"));
         }
 
-        input.read_exact(rest).context(Message::ReadingPackage)?;
+        // Everything else in the lead is obsolete.
+        input
+            .read_exact(&mut [0; 92])
+            .context(Message::ReadingPackage)?;
 
         skip_signature(&mut input)?;
         let tags = Tags::read(&mut input)?;
@@ -571,9 +574,11 @@ mod tests {
         let mut out = Vec::new();
         Lead::new("hello").write(&mut out).unwrap();
         Header::build_v4_signature(b"", 0, None)
+            .unwrap()
             .write_signature(&mut out)
             .unwrap();
         Header::from_entries(entries, RPMTAG_HEADERIMMUTABLE)
+            .unwrap()
             .write(&mut out)
             .unwrap();
         out.extend(payload);
@@ -626,7 +631,9 @@ mod tests {
         for (name, index, contents) in entries {
             let mut entry = match stripped {
                 true => write_stripped_cpio(&mut out, *index, contents.len() as u64),
-                false => EntryBuilder::new(name).write_cpio(&mut out, contents.len() as u32),
+                false => EntryBuilder::new(name)
+                    .write_cpio(&mut out, contents.len() as u32)
+                    .unwrap(),
             };
             entry.write_all(contents).unwrap();
             entry.finish().unwrap();
@@ -1021,7 +1028,7 @@ echo ghost > %{buildroot}/var/ghost
                 IndexData::Int16(v) => IndexData::Int16(v[..5].to_vec()),
                 IndexData::Int32(v) => IndexData::Int32(v[..5].to_vec()),
                 IndexData::StringArray(v) => IndexData::StringArray(v[..5].to_vec()),
-                _ => unreachable!(),
+                _ => panic!("unexpected type of tag {tag}"),
             };
 
             let mut tags = file_tags();

@@ -378,8 +378,7 @@ impl Builder {
     where
         P: AsRef<RelativePath>,
     {
-        self.files.push(FileBuilder::new(path));
-        self.files.last_mut().unwrap()
+        self.files.push_mut(FileBuilder::new(path))
     }
 
     /// Insert a `Requires` dependency and return its associated builder.
@@ -387,8 +386,7 @@ impl Builder {
     where
         N: fmt::Display,
     {
-        self.depends.push(DependsBuilder::new(name.to_string()));
-        self.depends.last_mut().unwrap()
+        self.depends.push_mut(DependsBuilder::new(name.to_string()))
     }
 
     /// Build and write the RPM archive to the given writer.
@@ -463,7 +461,10 @@ impl Builder {
                 let dir = if root_child {
                     "/".to_owned()
                 } else {
-                    format!("/{}/", parent.strip_prefix(".").unwrap().to_string_lossy())
+                    format!(
+                        "/{}/",
+                        parent.strip_prefix(".").unwrap_or(parent).to_string_lossy()
+                    )
                 };
                 (normalized.clone(), dir)
             } else {
@@ -537,16 +538,16 @@ impl Builder {
                 path: cpio_path.clone(),
             };
             let file_size = entry.source.size()?;
-            let ino = (idx + 1) as u32;
+            let idx = u32::try_from(idx).context(Message::TooManyFiles)?;
+            let ino = idx.checked_add(1).context(Message::TooManyFiles)?;
             let mtime = match self.source_date {
                 Some(d) if d < entry.modified_at => d,
                 _ => entry.modified_at,
             };
 
-            let dir_idx = directories
-                .iter()
-                .position(|d| d == &entry.dir)
-                .expect("directory was inserted with file entry") as u32;
+            // The directories are in order, so this is the index of this one.
+            let dir_idx = directories.iter().take_while(|d| **d < entry.dir).count();
+            let dir_idx = u32::try_from(dir_idx).context(Message::TooManyFiles)?;
 
             file_sizes.push(file_size);
             file_modes.push(entry.mode);
@@ -568,13 +569,15 @@ impl Builder {
             file_hashes.push(file_hasher.into_hex());
 
             let mut writer = if !uses_large_files {
+                let file_size = u32::try_from(file_size).context(Message::EntryTooLarge)?;
+
                 cpio::EntryBuilder::new(cpio_path)
                     .mode(u32::from(entry.mode))
                     .ino(ino)
                     .mtime(mtime)
-                    .write_cpio(&mut archive, file_size as u32)
+                    .write_cpio(&mut archive, file_size)?
             } else {
-                cpio::write_stripped_cpio(&mut archive, idx as u32, file_size)
+                cpio::write_stripped_cpio(&mut archive, idx, file_size)
             };
             if file_size > 0 {
                 io::copy(&mut entry.source.open()?, &mut writer).with_context(adding)?;
@@ -747,7 +750,7 @@ impl Builder {
             }
         }
 
-        let header = Header::from_entries(records, RPMTAG_HEADERIMMUTABLE);
+        let header = Header::from_entries(records, RPMTAG_HEADERIMMUTABLE)?;
 
         let mut header_bytes = Vec::new();
         header
@@ -755,7 +758,7 @@ impl Builder {
             .context(Message::BuildingHeader)?;
 
         let signature =
-            Header::build_v4_signature(&header_bytes, payload.len(), self.reserved_space);
+            Header::build_v4_signature(&header_bytes, payload.len(), self.reserved_space)?;
 
         lead.write(&mut out).context(Message::WritingPackage)?;
         signature

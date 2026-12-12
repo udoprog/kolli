@@ -228,8 +228,16 @@ pub(crate) enum Message {
     UnsupportedEntry {
         reason: &'static str,
     },
+    #[cfg(any(feature = "msi", feature = "rpm"))]
+    TooManyFiles,
     #[cfg(feature = "msi")]
     CabinetTooLarge,
+    #[cfg(feature = "msi")]
+    PackageTooLarge,
+    #[cfg(feature = "msi")]
+    InvalidTableValue {
+        table: &'static str,
+    },
     #[cfg(feature = "msi")]
     OutsideCabinet,
     #[cfg(feature = "msi")]
@@ -282,6 +290,8 @@ pub(crate) enum Message {
     },
     #[cfg(feature = "rpm")]
     BuildingHeader,
+    #[cfg(feature = "rpm")]
+    HeaderTooLarge,
     #[cfg(feature = "rpm")]
     WritingPayload,
     #[cfg(feature = "rpm")]
@@ -374,6 +384,14 @@ impl fmt::Display for Message {
             }
             #[cfg(any(feature = "deb", feature = "rpm"))]
             Self::UnsupportedEntry { reason } => write!(f, "unsupported archive entry: {reason}"),
+            #[cfg(any(feature = "msi", feature = "rpm"))]
+            Self::TooManyFiles => write!(f, "too many files for the package format"),
+            #[cfg(feature = "msi")]
+            Self::PackageTooLarge => write!(f, "package is too large"),
+            #[cfg(feature = "msi")]
+            Self::InvalidTableValue { table } => {
+                write!(f, "value does not fit its column in table `{table}`")
+            }
             #[cfg(feature = "msi")]
             Self::CabinetTooLarge => write!(f, "CAB archive size exceeds 4 GiB limit"),
             #[cfg(feature = "msi")]
@@ -427,6 +445,8 @@ impl fmt::Display for Message {
             }
             #[cfg(feature = "rpm")]
             Self::BuildingHeader => write!(f, "building header"),
+            #[cfg(feature = "rpm")]
+            Self::HeaderTooLarge => write!(f, "header is too large"),
             #[cfg(feature = "rpm")]
             Self::WritingPayload => write!(f, "writing payload"),
             #[cfg(feature = "rpm")]

@@ -4,6 +4,7 @@ use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
 
 use super::constants::*;
+use crate::error::{Context, Error, Message};
 
 /// Legacy 96-byte RPM lead section.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,8 +23,11 @@ pub(crate) struct Lead {
 impl Lead {
     pub(crate) fn new(name: &str) -> Self {
         let mut name_arr = [0u8; 66];
-        let len = name.len().min(name_arr.len() - 1);
-        name_arr[..len].copy_from_slice(&name.as_bytes()[..len]);
+
+        // The last byte is always a NUL.
+        for (out, byte) in name_arr.iter_mut().zip(name.bytes().take(65)) {
+            *out = byte;
+        }
 
         Self {
             magic: RPM_MAGIC,
@@ -62,29 +66,29 @@ pub(crate) struct Header {
 
 impl Header {
     /// Build a header from unsorted entries, prepending the immutable region tag.
-    pub(crate) fn from_entries(mut entries: Vec<IndexEntry>, region_tag: u32) -> Self {
+    pub(crate) fn from_entries(
+        mut entries: Vec<IndexEntry>,
+        region_tag: u32,
+    ) -> Result<Self, Error> {
         entries.sort_by_key(|e| e.tag);
 
         let mut store = Vec::new();
         for entry in &mut entries {
-            let offset = store.len() as i32;
-            let alignment = entry.data.append(&mut store);
-            entry.offset = offset + alignment as i32;
+            align_store(&mut store, entry.data.alignment());
+            entry.offset = i32::try_from(store.len()).context(Message::HeaderTooLarge)?;
+            entry.data.append(&mut store);
         }
 
-        let region = create_region_tag(region_tag, entries.len() as i32, store.len() as i32);
+        let region = create_region_tag(region_tag, entries.len(), store.len())?;
         region.data.append(&mut store);
+        entries.insert(0, region);
 
-        let mut all_entries = Vec::with_capacity(entries.len() + 1);
-        all_entries.push(region);
-        all_entries.append(&mut entries);
-
-        Self {
-            num_entries: all_entries.len() as u32,
-            data_section_size: store.len() as u32,
-            index_entries: all_entries,
+        Ok(Self {
+            num_entries: u32::try_from(entries.len()).context(Message::HeaderTooLarge)?,
+            data_section_size: u32::try_from(store.len()).context(Message::HeaderTooLarge)?,
+            index_entries: entries,
             store,
-        }
+        })
     }
 
     /// Build the RPM v4 signature header for a serialized main header and payload length.
@@ -92,7 +96,7 @@ impl Header {
         header_bytes: &[u8],
         payload_len: usize,
         reserved_space: Option<u32>,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         let mut entries = Vec::new();
 
         let sha1_hex = encode_hex(&Sha1::digest(header_bytes));
@@ -107,7 +111,7 @@ impl Header {
             IndexData::StringTag(sha256_hex),
         ));
 
-        let content_len = (header_bytes.len() + payload_len) as u64;
+        let content_len = (header_bytes.len() as u64).saturating_add(payload_len as u64);
         if let Ok(len32) = u32::try_from(content_len) {
             entries.push(IndexEntry::new(
                 RPMSIGTAG_SIZE,
@@ -138,7 +142,7 @@ impl Header {
         out.write_all(&self.data_section_size.to_be_bytes())?;
 
         for entry in &self.index_entries {
-            entry.write_index(out)?;
+            out.write_all(entry.index_bytes().as_flattened())?;
         }
 
         out.write_all(&self.store)?;
@@ -150,32 +154,36 @@ impl Header {
         self.write(out)?;
         let padding = ((8 - (self.data_section_size % 8)) % 8) as usize;
         if padding > 0 {
-            out.write_all(&[0u8; 8][..padding])?;
+            out.write_all(&vec![0; padding])?;
         }
         Ok(())
     }
 }
 
-fn create_region_tag(tag: u32, records_count: i32, offset: i32) -> IndexEntry {
-    let mut region_data = Vec::with_capacity(INDEX_ENTRY_SIZE as usize);
+fn create_region_tag(tag: u32, records: usize, offset: usize) -> Result<IndexEntry, Error> {
+    // The size of the index including the region itself, negated.
+    let index_offset = i32::try_from(records)
+        .ok()
+        .and_then(|records| records.checked_add(1))
+        .and_then(|records| records.checked_mul(-(INDEX_ENTRY_SIZE as i32)))
+        .context(Message::HeaderTooLarge)?;
+
     let inner = IndexEntry {
         tag,
         data: IndexData::Bin(Vec::new()),
-        offset: (records_count + 1) * -(INDEX_ENTRY_SIZE as i32),
+        offset: index_offset,
         num_items: INDEX_ENTRY_SIZE,
     };
-    inner
-        .write_index(&mut region_data)
-        .expect("writing to Vec cannot fail");
 
-    let data = IndexData::Bin(region_data);
+    let data = IndexData::Bin(inner.index_bytes().as_flattened().to_vec());
     let num_items = data.num_items();
-    IndexEntry {
+
+    Ok(IndexEntry {
         tag,
         data,
-        offset,
+        offset: i32::try_from(offset).context(Message::HeaderTooLarge)?,
         num_items,
-    }
+    })
 }
 
 /// A single entry in an RPM header index table.
@@ -198,12 +206,13 @@ impl IndexEntry {
         }
     }
 
-    pub(crate) fn write_index(&self, out: &mut impl Write) -> io::Result<()> {
-        out.write_all(&self.tag.to_be_bytes())?;
-        out.write_all(&self.data.type_as_u32().to_be_bytes())?;
-        out.write_all(&self.offset.to_be_bytes())?;
-        out.write_all(&self.num_items.to_be_bytes())?;
-        Ok(())
+    fn index_bytes(&self) -> [[u8; 4]; 4] {
+        [
+            self.tag.to_be_bytes(),
+            self.data.type_as_u32().to_be_bytes(),
+            self.offset.to_be_bytes(),
+            self.num_items.to_be_bytes(),
+        ]
     }
 }
 
@@ -220,44 +229,30 @@ pub(crate) enum IndexData {
 }
 
 impl IndexData {
-    pub(crate) fn append(&self, store: &mut Vec<u8>) -> u32 {
+    fn alignment(&self) -> usize {
         match self {
-            IndexData::Int16(items) => {
-                let align = align_store(store, 2);
-                for item in items {
-                    store.extend_from_slice(&item.to_be_bytes());
-                }
-                align
-            }
-            IndexData::Int32(items) => {
-                let align = align_store(store, 4);
-                for item in items {
-                    store.extend_from_slice(&item.to_be_bytes());
-                }
-                align
-            }
-            IndexData::Int64(items) => {
-                let align = align_store(store, 8);
-                for item in items {
-                    store.extend_from_slice(&item.to_be_bytes());
-                }
-                align
-            }
+            IndexData::Int16(_) => 2,
+            IndexData::Int32(_) => 4,
+            IndexData::Int64(_) => 8,
+            _ => 1,
+        }
+    }
+
+    fn append(&self, store: &mut Vec<u8>) {
+        match self {
+            IndexData::Int16(items) => store.extend(items.iter().flat_map(|n| n.to_be_bytes())),
+            IndexData::Int32(items) => store.extend(items.iter().flat_map(|n| n.to_be_bytes())),
+            IndexData::Int64(items) => store.extend(items.iter().flat_map(|n| n.to_be_bytes())),
             IndexData::StringTag(s) => {
                 store.extend_from_slice(s.as_bytes());
                 store.push(0);
-                0
             }
-            IndexData::Bin(bytes) => {
-                store.extend_from_slice(bytes);
-                0
-            }
+            IndexData::Bin(bytes) => store.extend_from_slice(bytes),
             IndexData::StringArray(items) | IndexData::I18NString(items) => {
                 for item in items {
                     store.extend_from_slice(item.as_bytes());
                     store.push(0);
                 }
-                0
             }
         }
     }
@@ -286,22 +281,16 @@ impl IndexData {
     }
 }
 
-fn align_store(store: &mut Vec<u8>, boundary: usize) -> u32 {
-    let rem = store.len() % boundary;
-    if rem == 0 {
-        return 0;
+fn align_store(store: &mut Vec<u8>, alignment: usize) {
+    while !store.len().is_multiple_of(alignment) {
+        store.push(0);
     }
-    let pad = boundary - rem;
-    store.resize(store.len() + pad, 0);
-    pad as u32
 }
 
 pub(crate) fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
+    bytes
+        .iter()
+        .flat_map(|b| [b >> 4, b & 0x0f])
+        .filter_map(|digit| char::from_digit(u32::from(digit), 16))
+        .collect()
 }

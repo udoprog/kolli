@@ -5,8 +5,6 @@ use std::io::{self, Write};
 use crate::Error;
 use crate::error::{Context, Message};
 
-const HEADER_LEN: usize = 110;
-const STRIPPED_HEADER_LEN: usize = 14;
 pub(crate) const MAGIC_NEWC: &[u8] = b"070701";
 pub(crate) const MAGIC_STRIPPED: &[u8] = b"07070X";
 pub(crate) const TRAILER_NAME: &str = "TRAILER!!!";
@@ -14,6 +12,11 @@ pub(crate) const TRAILER_NAME: &str = "TRAILER!!!";
 fn pad_to_4(len: u64) -> usize {
     let rem = (len % 4) as usize;
     if rem == 0 { 0 } else { 4 - rem }
+}
+
+fn pad_header(header: &mut Vec<u8>) {
+    let pad = pad_to_4(header.len() as u64);
+    header.resize(header.len().saturating_add(pad), 0);
 }
 
 /// Metadata for a single newc CPIO entry.
@@ -55,41 +58,40 @@ impl<'a> EntryBuilder<'a> {
         self
     }
 
-    pub(crate) fn write_cpio<W: Write>(self, inner: W, file_size: u32) -> EntryWriter<W> {
-        let name_len = self.name.len() + 1;
-        let pad = pad_to_4((HEADER_LEN + name_len) as u64);
-        let mut header = Vec::with_capacity(HEADER_LEN + name_len + pad);
+    pub(crate) fn write_cpio<W: Write>(
+        self,
+        inner: W,
+        file_size: u32,
+    ) -> Result<EntryWriter<W>, Error> {
+        let name_len = u32::try_from(self.name.len())
+            .ok()
+            .and_then(|len| len.checked_add(1))
+            .context(Message::EntryTooLarge)?;
+        let mut header = Vec::new();
 
         header.extend_from_slice(MAGIC_NEWC);
         let fields = [
-            self.ino,
-            self.mode,
-            self.uid,
-            self.gid,
-            self.nlink,
-            self.mtime,
-            file_size,
+            self.ino, self.mode, self.uid, self.gid, self.nlink, self.mtime, file_size,
             0, // devmajor
             0, // devminor
             0, // rdevmajor
             0, // rdevminor
-            name_len as u32,
-            0, // check
+            name_len, 0, // check
         ];
         for field in fields {
-            write!(&mut header, "{field:08x}").expect("writing to Vec cannot fail");
+            header.extend_from_slice(format!("{field:08x}").as_bytes());
         }
         header.extend_from_slice(self.name.as_bytes());
         header.push(0);
-        header.resize(header.len() + pad, 0);
+        pad_header(&mut header);
 
-        EntryWriter {
+        Ok(EntryWriter {
             inner,
             written: 0,
             file_size: u64::from(file_size),
             header_size: header.len(),
             header,
-        }
+        })
     }
 }
 
@@ -99,11 +101,10 @@ pub(crate) fn write_stripped_cpio<W: Write>(
     file_index: u32,
     file_size: u64,
 ) -> EntryWriter<W> {
-    let pad = pad_to_4(STRIPPED_HEADER_LEN as u64);
-    let mut header = Vec::with_capacity(STRIPPED_HEADER_LEN + pad);
+    let mut header = Vec::new();
     header.extend_from_slice(MAGIC_STRIPPED);
-    write!(&mut header, "{file_index:08x}").expect("writing to Vec cannot fail");
-    header.resize(header.len() + pad, 0);
+    header.extend_from_slice(format!("{file_index:08x}").as_bytes());
+    pad_header(&mut header);
 
     EntryWriter {
         inner,
@@ -117,7 +118,7 @@ pub(crate) fn write_stripped_cpio<W: Write>(
 /// Writes the CPIO `TRAILER!!!` entry.
 pub(crate) fn write_trailer<W: Write>(inner: W) -> Result<W, Error> {
     EntryBuilder::new(TRAILER_NAME)
-        .write_cpio(inner, 0)
+        .write_cpio(inner, 0)?
         .finish()
 }
 
@@ -156,7 +157,7 @@ impl<W: Write> EntryWriter<W> {
         let pad = pad_to_4(total);
         if pad > 0 {
             self.inner
-                .write_all(&[0u8; 4][..pad])
+                .write_all(&vec![0; pad])
                 .context(Message::WritingPayload)?;
         }
 
@@ -167,7 +168,7 @@ impl<W: Write> EntryWriter<W> {
 
 impl<W: Write> Write for EntryWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.written + buf.len() as u64 > self.file_size {
+        if self.written.saturating_add(buf.len() as u64) > self.file_size {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "attempted to write past declared CPIO entry size",
@@ -175,7 +176,7 @@ impl<W: Write> Write for EntryWriter<W> {
         }
         self.flush_header()?;
         let n = self.inner.write(buf)?;
-        self.written += n as u64;
+        self.written = self.written.saturating_add(n as u64);
         Ok(n)
     }
 

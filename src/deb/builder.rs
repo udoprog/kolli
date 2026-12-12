@@ -76,8 +76,7 @@ impl Builder {
     where
         P: AsRef<RelativePath>,
     {
-        self.data.files.push(FileBuilder::new(path));
-        self.data.files.last_mut().unwrap()
+        self.data.files.push_mut(FileBuilder::new(path))
     }
 
     /// Insert a dependency and return its associated builder.
@@ -85,8 +84,7 @@ impl Builder {
     where
         N: fmt::Display,
     {
-        self.control.depends.push(DependsBuilder::new(name));
-        self.control.depends.last_mut().unwrap()
+        self.control.depends.push_mut(DependsBuilder::new(name))
     }
 
     /// Write the debian archive to the given writer.
@@ -160,7 +158,9 @@ impl ControlBuilder {
             writeln!(o, "Description: ")?;
         }
 
-        let installed_size = files.iter().map(|f| f.contents.len()).sum::<usize>();
+        let installed_size = files
+            .iter()
+            .fold(0usize, |n, f| n.saturating_add(f.contents.len()));
         writeln!(o, "Installed-Size: {installed_size}")?;
 
         match &self.depends[..] {

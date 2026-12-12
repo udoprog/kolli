@@ -161,8 +161,7 @@ impl Builder {
     where
         P: AsRef<RelativePath>,
     {
-        self.files.push(FileBuilder::new(path));
-        self.files.last_mut().unwrap()
+        self.files.push_mut(FileBuilder::new(path))
     }
 
     /// Build and write the MSI package to the given writer.
@@ -185,6 +184,11 @@ impl Builder {
                 reason: "must not be empty",
             }
             .into());
+        }
+
+        // The sequence of a file is a 16-bit signed integer.
+        if self.files.len() > i16::MAX as usize {
+            return Err(Message::TooManyFiles.into());
         }
 
         let upgrade_code = self
@@ -300,7 +304,7 @@ impl Builder {
         let mut cab_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(self.files.len());
         let mut seen_paths: BTreeMap<String, ()> = BTreeMap::new();
 
-        for (idx, file) in self.files.into_iter().enumerate() {
+        for (seq, file) in (1i32..).zip(self.files) {
             let norm = file.path.normalize();
             let raw = norm.as_str().trim_start_matches('/');
             if raw.is_empty() || raw.starts_with("..") {
@@ -354,7 +358,6 @@ impl Builder {
                 }
             }
 
-            let seq = (idx + 1) as i32;
             let file_id = format!("FILE_{seq}");
             let comp_id = format!("COMP_{seq}");
             let comp_guid = deterministic_guid(&["component", &self.name, raw]);
@@ -483,30 +486,28 @@ impl Builder {
 
         for table in &user_tables {
             tables_meta.add_row(vec![Value::from(table.name)]);
-            for (i, col) in table.columns.iter().enumerate() {
+            for (number, col) in (1i32..).zip(&table.columns) {
                 columns_meta.add_row(vec![
                     Value::from(table.name),
-                    Value::from((i + 1) as i32),
+                    Value::from(number),
                     Value::from(col.name),
                     Value::from(col.type_bits()),
                 ]);
             }
         }
 
-        let mut all_tables = Vec::with_capacity(user_tables.len() + 2);
-        all_tables.push(tables_meta);
-        all_tables.push(columns_meta);
+        let mut all_tables = vec![tables_meta, columns_meta];
         all_tables.extend(user_tables);
 
         // Intern all strings into the string pool first so we know `long_string_refs`.
         let mut pool = StringPool::new();
         let resolved: Vec<(&Table, Vec<Vec<_>>)> = all_tables
             .iter()
-            .map(|t| (t, t.intern_rows(&mut pool)))
-            .collect();
+            .map(|t| Ok((t, t.intern_rows(&mut pool)?)))
+            .collect::<Result<_, Error>>()?;
         let long_refs = pool.long_string_refs();
 
-        let mut streams = Vec::with_capacity(all_tables.len() + 4);
+        let mut streams = Vec::new();
 
         // SummaryInformation stream
         let summary = SummaryInfo::new(
@@ -518,11 +519,11 @@ impl Builder {
         );
         streams.push(Stream {
             name: SUMMARY_INFO_STREAM_NAME.to_owned(),
-            data: summary.encode(),
+            data: summary.encode()?,
         });
 
         // `_StringPool` and `_StringData`
-        let (pool_bytes, data_bytes) = pool.encode();
+        let (pool_bytes, data_bytes) = pool.encode()?;
         streams.push(Stream {
             name: streamname::encode("_StringPool", true),
             data: pool_bytes,
@@ -536,7 +537,7 @@ impl Builder {
         for (table, rows) in resolved {
             streams.push(Stream {
                 name: streamname::encode(table.name, true),
-                data: table.encode_rows(rows, long_refs),
+                data: table.encode_rows(rows, long_refs)?,
             });
         }
 
@@ -556,7 +557,7 @@ impl Builder {
             });
         }
 
-        cfb::write_cfb(&mut out, INSTALLER_CLSID, streams).context(Message::WritingPackage)
+        cfb::write_cfb(&mut out, INSTALLER_CLSID, streams)
     }
 }
 
@@ -567,7 +568,7 @@ fn deterministic_guid(parts: &[&str]) -> String {
         hasher.update(part.as_bytes());
         hasher.update(b"\0");
     }
-    let mut b: [u8; 16] = hasher.finalize()[..16].try_into().unwrap();
+    let mut b: [u8; 32] = hasher.finalize().into();
     b[6] = (b[6] & 0x0f) | 0x50; // version 5
     b[8] = (b[8] & 0x3f) | 0x80; // RFC 4122 variant
     format!(
@@ -647,7 +648,8 @@ fn make_short_name(name: &str, index: usize) -> String {
     };
     let suffix = format!("~{}", index % 1000);
     let max_prefix = 8usize.saturating_sub(suffix.len());
-    let short_stem = format!("{}{suffix}", &prefix[..prefix.len().min(max_prefix)]);
+    let mut short_stem: String = prefix.chars().take(max_prefix).collect();
+    short_stem.push_str(&suffix);
     match ext {
         Some(e) => {
             let clean_ext: String = e
@@ -970,5 +972,22 @@ mod tests {
             dup.write_to(Vec::new()).unwrap_err().message(),
             Message::InvalidDestinationPath { .. }
         ));
+    }
+
+    #[test]
+    fn more_files_than_sequence_numbers_is_an_error() {
+        let build = |count: usize| {
+            let mut builder = Builder::new("hello", Architecture::X64);
+
+            for i in 0..count {
+                builder.insert_file(format!("{i}"));
+            }
+
+            builder.write_to(std::io::sink())
+        };
+
+        build(32767).unwrap();
+        let error = build(32768).unwrap_err();
+        assert!(matches!(error.message(), Message::TooManyFiles));
     }
 }

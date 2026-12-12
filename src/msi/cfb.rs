@@ -16,7 +16,6 @@ const SECTOR_SIZE: usize = 512;
 const MINI_SECTOR_SIZE: usize = 64;
 const MINI_STREAM_CUTOFF: usize = 4096;
 const ENTRIES_PER_FAT: usize = SECTOR_SIZE / 4; // 128
-const ENTRIES_PER_DIR_SECTOR: usize = SECTOR_SIZE / 128; // 4
 const HEADER_DIFAT_COUNT: usize = 109;
 const DIFAT_ENTRIES_PER_SECTOR: usize = ENTRIES_PER_FAT - 1; // 127
 
@@ -63,12 +62,49 @@ fn cfb_name_cmp(a: &[u16], b: &[u16]) -> Ordering {
     })
 }
 
+/// Check that a sector, or the end of them, has a valid number.
+fn sector_id(index: usize) -> Result<u32, Error> {
+    u32::try_from(index)
+        .ok()
+        .filter(|id| *id <= MAXREGSECT)
+        .context(Message::PackageTooLarge)
+}
+
+/// Append `data` as a chain of zero-padded sectors, returning the first of them.
+/// There must be one entry in `fat` for each sector in `sectors`.
+fn push_chain(
+    data: &[u8],
+    sector_size: usize,
+    sectors: &mut Vec<u8>,
+    fat: &mut Vec<u32>,
+) -> Result<u32, Error> {
+    if data.is_empty() {
+        return Ok(ENDOFCHAIN);
+    }
+
+    let start = sector_id(fat.len())?;
+    let mut chunks = data.chunks(sector_size).peekable();
+
+    while let Some(chunk) = chunks.next() {
+        sectors.extend_from_slice(chunk);
+        let pad = sector_size.saturating_sub(chunk.len());
+        sectors.resize(sectors.len().saturating_add(pad), 0);
+
+        fat.push(match chunks.peek() {
+            Some(_) => sector_id(fat.len().saturating_add(1))?,
+            None => ENDOFCHAIN,
+        });
+    }
+
+    Ok(start)
+}
+
 /// Write a complete MS-CFB v3 container with `root_clsid` and flat root `streams`.
 pub(crate) fn write_cfb(
     out: &mut impl Write,
     root_clsid: [u8; 16],
     mut streams: Vec<Stream>,
-) -> io::Result<()> {
+) -> Result<(), Error> {
     // Sort streams in MS-CFB directory order (UTF-16 length, then case-insensitive UTF-16).
     streams.sort_by(|a, b| {
         let au: Vec<u16> = a.name.encode_utf16().collect();
@@ -76,93 +112,25 @@ pub(crate) fn write_cfb(
         cfb_name_cmp(&au, &bu)
     });
 
-    // Build mini-stream & mini-FAT for streams < 4096 bytes.
     let mut mini_stream = Vec::new();
     let mut mini_fat: Vec<u32> = Vec::new();
-    let mut regular_sectors: Vec<Vec<u8>> = Vec::new();
+    let mut sectors = Vec::new();
     let mut fat: Vec<u32> = Vec::new();
+    let mut nodes: Vec<DirNode> = Vec::with_capacity(streams.len());
 
-    let mut alloc_regular_chain = |data: &[u8]| -> u32 {
-        if data.is_empty() {
-            return ENDOFCHAIN;
-        }
-        let start = regular_sectors.len() as u32;
-        let chunks: Vec<&[u8]> = data.chunks(SECTOR_SIZE).collect();
-        for (i, chunk) in chunks.iter().enumerate() {
-            let mut sector = vec![0u8; SECTOR_SIZE];
-            sector[..chunk.len()].copy_from_slice(chunk);
-            regular_sectors.push(sector);
-            if i + 1 < chunks.len() {
-                fat.push(start + i as u32 + 1);
-            } else {
-                fat.push(ENDOFCHAIN);
-            }
-        }
-        start
-    };
-
-    let mut stream_locations: Vec<(u32, u64)> = Vec::with_capacity(streams.len());
-
+    // Streams < 4096 bytes are stored in the mini-stream.
     for stream in &streams {
-        let len = stream.data.len();
-        if len == 0 {
-            stream_locations.push((ENDOFCHAIN, 0));
-        } else if len < MINI_STREAM_CUTOFF {
-            let start = mini_fat.len() as u32;
-            let chunks: Vec<&[u8]> = stream.data.chunks(MINI_SECTOR_SIZE).collect();
-            for (i, chunk) in chunks.iter().enumerate() {
-                mini_stream.extend_from_slice(chunk);
-                let pad = MINI_SECTOR_SIZE - chunk.len();
-                mini_stream.resize(mini_stream.len() + pad, 0);
-                if i + 1 < chunks.len() {
-                    mini_fat.push(start + i as u32 + 1);
-                } else {
-                    mini_fat.push(ENDOFCHAIN);
-                }
-            }
-            stream_locations.push((start, len as u64));
+        let start_sector = if stream.data.len() < MINI_STREAM_CUTOFF {
+            push_chain(
+                &stream.data,
+                MINI_SECTOR_SIZE,
+                &mut mini_stream,
+                &mut mini_fat,
+            )?
         } else {
-            let start = alloc_regular_chain(&stream.data);
-            stream_locations.push((start, len as u64));
-        }
-    }
+            push_chain(&stream.data, SECTOR_SIZE, &mut sectors, &mut fat)?
+        };
 
-    // Allocate mini-stream in regular sectors.
-    let mini_stream_start = alloc_regular_chain(&mini_stream);
-    let mini_stream_size = mini_stream.len() as u64;
-
-    // Allocate mini-FAT sectors.
-    let (mini_fat_start, mini_fat_sectors) = if mini_fat.is_empty() {
-        (ENDOFCHAIN, 0u32)
-    } else {
-        let mut mini_fat_bytes = Vec::with_capacity(mini_fat.len() * 4);
-        for &entry in &mini_fat {
-            mini_fat_bytes.extend_from_slice(&entry.to_le_bytes());
-        }
-        let pad_entries = (ENTRIES_PER_FAT - (mini_fat.len() % ENTRIES_PER_FAT)) % ENTRIES_PER_FAT;
-        for _ in 0..pad_entries {
-            mini_fat_bytes.extend_from_slice(&FREESECT.to_le_bytes());
-        }
-        let count = (mini_fat_bytes.len() / SECTOR_SIZE) as u32;
-        let start = alloc_regular_chain(&mini_fat_bytes);
-        (start, count)
-    };
-
-    // Build directory nodes: index 0 = Root Entry, indices 1..=N = streams.
-    let mut nodes: Vec<DirNode> = Vec::with_capacity(streams.len() + 1);
-    nodes.push(DirNode {
-        name_utf16: "Root Entry".encode_utf16().collect(),
-        obj_type: 5, // Root Storage
-        color: 1,    // Black
-        left: NOSTREAM,
-        right: NOSTREAM,
-        child: NOSTREAM,
-        clsid: root_clsid,
-        start_sector: mini_stream_start,
-        size: mini_stream_size,
-    });
-
-    for (stream, (start, size)) in streams.iter().zip(stream_locations) {
         nodes.push(DirNode {
             name_utf16: stream.name.encode_utf16().collect(),
             obj_type: 2, // Stream
@@ -171,164 +139,163 @@ pub(crate) fn write_cfb(
             right: NOSTREAM,
             child: NOSTREAM,
             clsid: [0u8; 16],
-            start_sector: start,
-            size,
+            start_sector,
+            size: stream.data.len() as u64,
         });
     }
 
-    if !streams.is_empty() {
-        let max_depth = usize::BITS - streams.len().leading_zeros();
-        let root_child = build_rb_tree(&mut nodes, 1, streams.len(), 1, max_depth);
-        nodes[0].child = root_child;
-    }
+    let mini_stream_start = push_chain(&mini_stream, SECTOR_SIZE, &mut sectors, &mut fat)?;
 
-    // Serialize directory sectors.
-    let dir_sector_count = nodes.len().div_ceil(ENTRIES_PER_DIR_SECTOR);
-    let mut dir_bytes = Vec::with_capacity(dir_sector_count * SECTOR_SIZE);
+    let mini_fat_sectors = mini_fat.len().div_ceil(ENTRIES_PER_FAT);
+    mini_fat.resize(mini_fat_sectors.saturating_mul(ENTRIES_PER_FAT), FREESECT);
+    let mini_fat: Vec<u8> = mini_fat.iter().flat_map(|id| id.to_le_bytes()).collect();
+    let mini_fat_start = push_chain(&mini_fat, SECTOR_SIZE, &mut sectors, &mut fat)?;
+
+    // Directory entry 0 is the root, and 1..=N are the streams.
+    let max_depth = usize::BITS.saturating_sub(nodes.len().leading_zeros());
+    let root = DirNode {
+        name_utf16: "Root Entry".encode_utf16().collect(),
+        obj_type: 5, // Root Storage
+        color: 1,    // Black
+        left: NOSTREAM,
+        right: NOSTREAM,
+        child: build_rb_tree(&mut nodes, 1, 1, max_depth)?,
+        clsid: root_clsid,
+        start_sector: mini_stream_start,
+        size: mini_stream.len() as u64,
+    };
+
+    let mut directory = Vec::new();
+    write_dir_entry(&mut directory, &root);
     for node in &nodes {
-        write_dir_entry(&mut dir_bytes, node);
+        write_dir_entry(&mut directory, node);
     }
-    dir_bytes.resize(dir_sector_count * SECTOR_SIZE, 0);
-    // Mark unused directory slots with NOSTREAM siblings/child.
-    let rem_slots = dir_sector_count * ENTRIES_PER_DIR_SECTOR - nodes.len();
-    for slot in 0..rem_slots {
-        let base = (nodes.len() + slot) * 128;
-        dir_bytes[base + 68..base + 72].copy_from_slice(&NOSTREAM.to_le_bytes());
-        dir_bytes[base + 72..base + 76].copy_from_slice(&NOSTREAM.to_le_bytes());
-        dir_bytes[base + 76..base + 80].copy_from_slice(&NOSTREAM.to_le_bytes());
+    // Unused directory entries have NOSTREAM siblings and child.
+    while !directory.len().is_multiple_of(SECTOR_SIZE) {
+        directory.extend_from_slice(&[0; 68]);
+        directory.extend_from_slice(&[0xff; 12]);
+        directory.extend_from_slice(&[0; 48]);
     }
-    let dir_start = alloc_regular_chain(&dir_bytes);
+    let dir_start = push_chain(&directory, SECTOR_SIZE, &mut sectors, &mut fat)?;
 
     // Solve fixed-point for number of FAT and DIFAT sectors.
-    let data_sectors = regular_sectors.len();
-    let mut fat_sector_count = 1usize;
-    let mut difat_sector_count = 0usize;
+    let data_sectors = fat.len();
+    let mut fat_sectors = 1usize;
+    let mut difat_sectors = 0usize;
     loop {
-        let total = data_sectors + fat_sector_count + difat_sector_count;
+        let total = data_sectors
+            .saturating_add(fat_sectors)
+            .saturating_add(difat_sectors);
         let needed_fat = total.div_ceil(ENTRIES_PER_FAT).max(1);
         let needed_difat = needed_fat
             .saturating_sub(HEADER_DIFAT_COUNT)
             .div_ceil(DIFAT_ENTRIES_PER_SECTOR);
-        if needed_fat == fat_sector_count && needed_difat == difat_sector_count {
+        if needed_fat == fat_sectors && needed_difat == difat_sectors {
             break;
         }
-        fat_sector_count = needed_fat;
-        difat_sector_count = needed_difat;
+        fat_sectors = needed_fat;
+        difat_sectors = needed_difat;
     }
 
-    let fat_start_sector = regular_sectors.len() as u32;
-    fat.extend(std::iter::repeat_n(FATSECT, fat_sector_count));
-    let difat_start_sector = if difat_sector_count > 0 {
-        fat_start_sector + fat_sector_count as u32
+    let difat_start = data_sectors.saturating_add(fat_sectors);
+    let difat_end = sector_id(difat_start.saturating_add(difat_sectors))?;
+    let difat_start = sector_id(difat_start)?;
+    let mut fat_ids = sector_id(data_sectors)?..difat_start;
+
+    fat.extend(std::iter::repeat_n(FATSECT, fat_sectors));
+    fat.extend(std::iter::repeat_n(DIFSECT, difat_sectors));
+    fat.resize(fat_sectors.saturating_mul(ENTRIES_PER_FAT), FREESECT);
+
+    // Build 512-byte CFB header.
+    let mut header = Vec::with_capacity(SECTOR_SIZE);
+    header.extend_from_slice(&CFB_MAGIC);
+    header.extend_from_slice(&[0; 16]); // 8..24 CLSID
+    header.extend_from_slice(&0x003Eu16.to_le_bytes()); // 24..26 minor version
+    header.extend_from_slice(&0x0003u16.to_le_bytes()); // 26..28 major version = 3
+    header.extend_from_slice(&0xFFFEu16.to_le_bytes()); // 28..30 little-endian
+    header.extend_from_slice(&9u16.to_le_bytes()); // 30..32 sector shift = 512
+    header.extend_from_slice(&6u16.to_le_bytes()); // 32..34 mini sector shift = 64
+    header.extend_from_slice(&[0; 6]); // 34..40 reserved
+    header.extend_from_slice(&0u32.to_le_bytes()); // 40..44 num dir sectors = 0 (v3)
+    header.extend_from_slice(&sector_id(fat_sectors)?.to_le_bytes()); // 44..48
+    header.extend_from_slice(&dir_start.to_le_bytes()); // 48..52
+    header.extend_from_slice(&0u32.to_le_bytes()); // 52..56 transaction signature
+    header.extend_from_slice(&(MINI_STREAM_CUTOFF as u32).to_le_bytes()); // 56..60
+    header.extend_from_slice(&mini_fat_start.to_le_bytes()); // 60..64
+    header.extend_from_slice(&sector_id(mini_fat_sectors)?.to_le_bytes()); // 64..68
+    let first_difat = if difat_sectors > 0 {
+        difat_start
     } else {
         ENDOFCHAIN
     };
-    fat.extend(std::iter::repeat_n(DIFSECT, difat_sector_count));
-    debug_assert!((fat.len() as u32) <= MAXREGSECT);
-
-    // Pad FAT to full sector boundary.
-    fat.resize(fat_sector_count * ENTRIES_PER_FAT, FREESECT);
-
-    // Build 512-byte CFB header.
-    let mut header = vec![0u8; SECTOR_SIZE];
-    header[0..8].copy_from_slice(&CFB_MAGIC);
-    // bytes 8..24: CLSID = 0
-    header[24..26].copy_from_slice(&0x003Eu16.to_le_bytes()); // minor version
-    header[26..28].copy_from_slice(&0x0003u16.to_le_bytes()); // major version = 3
-    header[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes()); // little-endian
-    header[30..32].copy_from_slice(&9u16.to_le_bytes()); // sector shift = 512
-    header[32..34].copy_from_slice(&6u16.to_le_bytes()); // mini sector shift = 64
-    // bytes 34..40: reserved = 0
-    // bytes 40..44: num dir sectors = 0 (v3)
-    header[44..48].copy_from_slice(&(fat_sector_count as u32).to_le_bytes());
-    header[48..52].copy_from_slice(&dir_start.to_le_bytes());
-    // bytes 52..56: transaction signature = 0
-    header[56..60].copy_from_slice(&(MINI_STREAM_CUTOFF as u32).to_le_bytes());
-    header[60..64].copy_from_slice(&mini_fat_start.to_le_bytes());
-    header[64..68].copy_from_slice(&mini_fat_sectors.to_le_bytes());
-    header[68..72].copy_from_slice(&difat_start_sector.to_le_bytes());
-    header[72..76].copy_from_slice(&(difat_sector_count as u32).to_le_bytes());
-
-    for i in 0..HEADER_DIFAT_COUNT {
-        let val = if i < fat_sector_count {
-            fat_start_sector + i as u32
-        } else {
-            FREESECT
-        };
-        let off = 76 + i * 4;
-        header[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    header.extend_from_slice(&first_difat.to_le_bytes()); // 68..72
+    header.extend_from_slice(&sector_id(difat_sectors)?.to_le_bytes()); // 72..76
+    for _ in 0..HEADER_DIFAT_COUNT {
+        let id = fat_ids.next().unwrap_or(FREESECT);
+        header.extend_from_slice(&id.to_le_bytes());
     }
 
-    // Write header, data sectors, FAT sectors, and DIFAT sectors.
-    out.write_all(&header)?;
-    for sector in &regular_sectors {
-        out.write_all(sector)?;
-    }
-    for chunk in fat.as_chunks::<ENTRIES_PER_FAT>().0 {
-        for &entry in chunk {
-            out.write_all(&entry.to_le_bytes())?;
+    let mut difat = Vec::new();
+    for id in difat_start..difat_end {
+        for _ in 0..DIFAT_ENTRIES_PER_SECTOR {
+            let id = fat_ids.next().unwrap_or(FREESECT);
+            difat.extend_from_slice(&id.to_le_bytes());
         }
+        let next = Some(id.saturating_add(1)).filter(|next| *next < difat_end);
+        difat.extend_from_slice(&next.unwrap_or(ENDOFCHAIN).to_le_bytes());
     }
-    for d in 0..difat_sector_count {
-        let mut sector = Vec::with_capacity(SECTOR_SIZE);
-        for slot in 0..DIFAT_ENTRIES_PER_SECTOR {
-            let fat_idx = HEADER_DIFAT_COUNT + d * DIFAT_ENTRIES_PER_SECTOR + slot;
-            let val = if fat_idx < fat_sector_count {
-                fat_start_sector + fat_idx as u32
-            } else {
-                FREESECT
-            };
-            sector.extend_from_slice(&val.to_le_bytes());
-        }
-        let next = if d + 1 < difat_sector_count {
-            difat_start_sector + d as u32 + 1
-        } else {
-            ENDOFCHAIN
-        };
-        sector.extend_from_slice(&next.to_le_bytes());
-        out.write_all(&sector)?;
+
+    let fat: Vec<u8> = fat.iter().flat_map(|id| id.to_le_bytes()).collect();
+
+    for part in [header, sectors, fat, difat] {
+        out.write_all(&part).context(Message::WritingPackage)?;
     }
 
     Ok(())
 }
 
-/// Build a valid balanced red-black tree over `nodes[lo..=hi]`, returning the subtree root index.
-fn build_rb_tree(nodes: &mut [DirNode], lo: usize, hi: usize, depth: u32, max_depth: u32) -> u32 {
-    let mid = lo + (hi - lo) / 2;
-    let left = if mid > lo {
-        build_rb_tree(nodes, lo, mid - 1, depth + 1, max_depth)
-    } else {
-        NOSTREAM
+/// Build a valid balanced red-black tree over `nodes`, the first of which has the index
+/// `first`, returning the subtree root index.
+fn build_rb_tree(
+    nodes: &mut [DirNode],
+    first: u32,
+    depth: u32,
+    max_depth: u32,
+) -> Result<u32, Error> {
+    let mid = nodes.len().saturating_sub(1) / 2;
+    let Some((left, [node, right @ ..])) = nodes.split_at_mut_checked(mid) else {
+        return Ok(NOSTREAM);
     };
-    let right = if mid < hi {
-        build_rb_tree(nodes, mid + 1, hi, depth + 1, max_depth)
-    } else {
-        NOSTREAM
-    };
+
+    let index = u32::try_from(mid)
+        .ok()
+        .and_then(|mid| first.checked_add(mid))
+        .context(Message::PackageTooLarge)?;
+    let next = index.checked_add(1).context(Message::PackageTooLarge)?;
+    let child_depth = depth.saturating_add(1);
 
     // Color nodes at the deepest level red (except the root) so every root-to-leaf path
     // has the exact same black-height.
-    nodes[mid].left = left;
-    nodes[mid].right = right;
-    nodes[mid].color = if depth > 1 && depth == max_depth {
+    node.left = build_rb_tree(left, first, child_depth, max_depth)?;
+    node.right = build_rb_tree(right, next, child_depth, max_depth)?;
+    node.color = if depth > 1 && depth == max_depth {
         0
     } else {
         1
     };
-    mid as u32
+    Ok(index)
 }
 
 fn write_dir_entry(out: &mut Vec<u8>, node: &DirNode) {
-    let start = out.len();
     // 64 bytes UTF-16LE name (max 31 chars + NUL)
-    let name_len = node.name_utf16.len().min(31);
-    for &unit in &node.name_utf16[..name_len] {
-        out.extend_from_slice(&unit.to_le_bytes());
+    let mut name = [[0u8; 2]; 32];
+    let mut byte_len = 2u16;
+    for (out, unit) in name.iter_mut().zip(node.name_utf16.iter().take(31)) {
+        *out = unit.to_le_bytes();
+        byte_len = byte_len.saturating_add(2);
     }
-    out.extend_from_slice(&0u16.to_le_bytes()); // NUL terminator
-    out.resize(start + 64, 0);
 
-    let byte_len = ((name_len + 1) * 2) as u16;
+    out.extend_from_slice(name.as_flattened());
     out.extend_from_slice(&byte_len.to_le_bytes()); // 64..66
     out.push(node.obj_type); // 66
     out.push(node.color); // 67
@@ -341,7 +308,6 @@ fn write_dir_entry(out: &mut Vec<u8>, node: &DirNode) {
     out.extend_from_slice(&0u64.to_le_bytes()); // 108..116 modified time
     out.extend_from_slice(&node.start_sector.to_le_bytes()); // 116..120
     out.extend_from_slice(&node.size.to_le_bytes()); // 120..128
-    debug_assert_eq!(out.len() - start, 128);
 }
 
 /// Upper limit of the entries held of the FAT and of the mini FAT.

@@ -1,6 +1,6 @@
 //! Minimal PNG encoder and IEEE CRC-32 helper for default MSIX visual assets.
 
-use std::io::Write;
+use std::io::{self, Write};
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
@@ -19,22 +19,20 @@ pub(crate) fn crc32(data: &[u8]) -> u32 {
 }
 
 /// Generate a valid solid-color RGBA PNG of `(width, height)` pixels.
-pub(crate) fn solid_rgba(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
-    let row_len = 1 + (width as usize) * 4;
-    let mut row = Vec::with_capacity(row_len);
-    row.push(0); // filter type = None
+pub(crate) fn solid_rgba(width: u32, height: u32, rgba: [u8; 4]) -> io::Result<Vec<u8>> {
+    let mut row = vec![0]; // filter type = None
     for _ in 0..width {
         row.extend_from_slice(&rgba);
     }
 
-    let mut raw = Vec::with_capacity((height as usize) * row_len);
+    let mut raw = Vec::new();
     for _ in 0..height {
         raw.extend_from_slice(&row);
     }
 
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(&raw).expect("in-memory zlib write");
-    let compressed = encoder.finish().expect("in-memory zlib finish");
+    encoder.write_all(&raw)?;
+    let compressed = encoder.finish()?;
 
     let mut out = Vec::new();
     out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
@@ -47,17 +45,19 @@ pub(crate) fn solid_rgba(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
     ihdr.push(0); // compression
     ihdr.push(0); // filter
     ihdr.push(0); // interlace
-    write_chunk(&mut out, b"IHDR", &ihdr);
-    write_chunk(&mut out, b"IDAT", &compressed);
-    write_chunk(&mut out, b"IEND", &[]);
-    out
+    write_chunk(&mut out, b"IHDR", &ihdr)?;
+    write_chunk(&mut out, b"IDAT", &compressed)?;
+    write_chunk(&mut out, b"IEND", &[])?;
+    Ok(out)
 }
 
-fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    let start = out.len();
-    out.extend_from_slice(kind);
-    out.extend_from_slice(data);
-    let checksum = crc32(&out[start..]);
-    out.extend_from_slice(&checksum.to_be_bytes());
+fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(data.len()).map_err(io::Error::other)?;
+    let mut body = kind.to_vec();
+    body.extend_from_slice(data);
+
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&crc32(&body).to_be_bytes());
+    Ok(())
 }

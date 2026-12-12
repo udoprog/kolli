@@ -68,22 +68,25 @@ impl StringPool {
     }
 
     /// Intern a string, incrementing its refcount, and return its 1-based `StringRef`.
-    pub(crate) fn intern(&mut self, value: impl Into<String>) -> StringRef {
+    pub(crate) fn intern(&mut self, value: impl Into<String>) -> Result<StringRef, Error> {
         let value = value.into();
         if let Some(&id) = self.index.get(&value) {
-            let entry = &mut self.strings[(id - 1) as usize];
-            entry.1 = entry.1.saturating_add(1);
-            return StringRef(id);
+            let index = (id as usize).checked_sub(1);
+            if let Some((_, refcount)) = index.and_then(|index| self.strings.get_mut(index)) {
+                *refcount = refcount.saturating_add(1);
+            }
+            return Ok(StringRef(id));
         }
 
-        let id = (self.strings.len() + 1) as u32;
+        let id = u32::try_from(self.strings.len().saturating_add(1))
+            .context(Message::MetadataTooLarge)?;
         self.index.insert(value.clone(), id);
         self.strings.push((value, 1));
-        StringRef(id)
+        Ok(StringRef(id))
     }
 
     /// Serialize into `(_StringPool bytes, _StringData bytes)`.
-    pub(crate) fn encode(&self) -> (Vec<u8>, Vec<u8>) {
+    pub(crate) fn encode(&self) -> Result<(Vec<u8>, Vec<u8>), Error> {
         let mut pool = Vec::new();
         let mut data = Vec::new();
 
@@ -97,18 +100,19 @@ impl StringPool {
         for (s, refcount) in &self.strings {
             let bytes = encode_cp1252(s);
             let len = bytes.len();
-            if len > u16::MAX as usize {
+            if let Ok(len) = u16::try_from(len) {
+                pool.extend_from_slice(&len.to_le_bytes());
+                pool.extend_from_slice(&refcount.to_le_bytes());
+            } else {
+                let len = u32::try_from(len).context(Message::MetadataTooLarge)?;
                 pool.extend_from_slice(&0u16.to_le_bytes());
                 pool.extend_from_slice(&refcount.to_le_bytes());
-                pool.extend_from_slice(&(len as u32).to_le_bytes());
-            } else {
-                pool.extend_from_slice(&(len as u16).to_le_bytes());
-                pool.extend_from_slice(&refcount.to_le_bytes());
+                pool.extend_from_slice(&len.to_le_bytes());
             }
             data.extend_from_slice(&bytes);
         }
 
-        (pool, data)
+        Ok((pool, data))
     }
 }
 
@@ -242,10 +246,10 @@ mod tests {
     fn pool_round_trip() {
         let long = "x".repeat(70_000);
         let mut pool = StringPool::new();
-        let a = pool.intern("Caf\u{e9}");
-        let b = pool.intern(long.clone());
-        let c = pool.intern("last");
-        let (pool, data) = pool.encode();
+        let a = pool.intern("Caf\u{e9}").unwrap();
+        let b = pool.intern(long.clone()).unwrap();
+        let c = pool.intern("last").unwrap();
+        let (pool, data) = pool.encode().unwrap();
 
         let strings = Strings::decode(&pool, data).unwrap();
         assert!(!strings.long_refs());

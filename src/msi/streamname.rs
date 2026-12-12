@@ -11,20 +11,17 @@ pub(crate) fn encode(name: &str, is_table: bool) -> String {
     }
     let mut chars = name.chars().peekable();
     while let Some(ch1) = chars.next() {
-        if let Some(v1) = to_b64(ch1) {
-            if let Some(&ch2) = chars.peek()
-                && let Some(v2) = to_b64(ch2)
-            {
-                let encoded = 0x3800 + (v2 << 6) + v1;
-                output.push(char::from_u32(encoded).unwrap());
-                chars.next();
-                continue;
-            }
-            let encoded = 0x4800 + v1;
-            output.push(char::from_u32(encoded).unwrap());
-        } else {
-            output.push(ch1);
+        let v1 = to_b64(ch1);
+        if let Some(v1) = v1
+            && let Some(v2) = chars.peek().copied().and_then(to_b64)
+            && let Some(pair) = char::from_u32(0x3800 + (v2 << 6) + v1)
+        {
+            output.push(pair);
+            chars.next();
+            continue;
         }
+        let single = v1.and_then(|v1| char::from_u32(0x4800 + v1));
+        output.push(single.unwrap_or(ch1));
     }
     output
 }

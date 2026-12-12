@@ -759,12 +759,15 @@ mod tests {
         let tables = tables.into_iter().chain([names, columns]);
         let mut pool = StringPool::new();
         let rows = tables
-            .map(|table| (table.intern_rows(&mut pool), table))
+            .map(|table| (table.intern_rows(&mut pool).unwrap(), table))
             .collect::<Vec<_>>();
-        let (pool_data, string_data) = pool.encode();
+        let (pool_data, string_data) = pool.encode().unwrap();
         let mut streams = vec![("_StringPool", pool_data), ("_StringData", string_data)];
         for (rows, table) in rows {
-            streams.push((table.name, table.encode_rows(rows, pool.long_string_refs())));
+            streams.push((
+                table.name,
+                table.encode_rows(rows, pool.long_string_refs()).unwrap(),
+            ));
         }
         let mut streams = streams
             .into_iter()
@@ -775,7 +778,7 @@ mod tests {
             .collect::<Vec<_>>();
         streams.push(Stream {
             name: SUMMARY_INFO_STREAM_NAME.to_owned(),
-            data: SummaryInfo::new("", "", "", "", "").encode(),
+            data: SummaryInfo::new("", "", "", "", "").encode().unwrap(),
         });
         streams.extend(cabinets.into_iter().map(|(name, data)| Stream {
             name: streamname::encode(name, false),

@@ -34,30 +34,26 @@ impl ColumnType {
         }
     }
 
-    fn write_value(self, out: &mut Vec<u8>, value: ValueRef, long_refs: bool) {
-        match self {
-            Self::Int16 => match value {
-                ValueRef::Null => out.extend_from_slice(&0i16.to_le_bytes()),
-                ValueRef::Int(n) => {
-                    let encoded = (n as i16) ^ -0x8000;
-                    out.extend_from_slice(&encoded.to_le_bytes());
-                }
-                ValueRef::Str(_) => panic!("string written to Int16 column"),
-            },
-            Self::Int32 => match value {
-                ValueRef::Null => out.extend_from_slice(&0i32.to_le_bytes()),
-                ValueRef::Int(n) => {
-                    let encoded = n ^ -0x8000_0000;
-                    out.extend_from_slice(&encoded.to_le_bytes());
-                }
-                ValueRef::Str(_) => panic!("string written to Int32 column"),
-            },
-            Self::Str(_) => match value {
-                ValueRef::Null => StringRef::write(out, None, long_refs),
-                ValueRef::Str(sref) => StringRef::write(out, Some(sref), long_refs),
-                ValueRef::Int(_) => panic!("int written to Str column"),
-            },
+    /// Append a value, or give `None` if it is not one for this type.
+    fn write_value(self, out: &mut Vec<u8>, value: ValueRef, long_refs: bool) -> Option<()> {
+        match (self, value) {
+            (Self::Int16, ValueRef::Null) => out.extend_from_slice(&0i16.to_le_bytes()),
+            (Self::Int16, ValueRef::Int(n)) => {
+                let encoded = i16::try_from(n).ok()? ^ -0x8000;
+                out.extend_from_slice(&encoded.to_le_bytes());
+            }
+            (Self::Int32, ValueRef::Null) => out.extend_from_slice(&0i32.to_le_bytes()),
+            (Self::Int32, ValueRef::Int(n)) => {
+                let encoded = n ^ -0x8000_0000;
+                out.extend_from_slice(&encoded.to_le_bytes());
+            }
+            (Self::Str(_), ValueRef::Null) => StringRef::write(out, None, long_refs),
+            (Self::Str(_), ValueRef::Str(sref)) => StringRef::write(out, Some(sref), long_refs),
+            (Self::Int16 | Self::Int32, ValueRef::Str(_)) | (Self::Str(_), ValueRef::Int(_)) => {
+                return None;
+            }
         }
+        Some(())
     }
 }
 
@@ -209,20 +205,21 @@ impl Table {
     }
 
     pub(crate) fn add_row(&mut self, row: Vec<Value>) {
-        debug_assert_eq!(row.len(), self.columns.len());
         self.rows.push(row);
     }
 
     /// Intern all string values in this table and return resolved rows.
-    pub(crate) fn intern_rows(&self, pool: &mut StringPool) -> Vec<Vec<ValueRef>> {
+    pub(crate) fn intern_rows(&self, pool: &mut StringPool) -> Result<Vec<Vec<ValueRef>>, Error> {
         self.rows
             .iter()
             .map(|row| {
                 row.iter()
-                    .map(|val| match val {
-                        Value::Null => ValueRef::Null,
-                        Value::Int(n) => ValueRef::Int(*n),
-                        Value::Str(s) => ValueRef::Str(pool.intern(s.clone())),
+                    .map(|val| {
+                        Ok(match val {
+                            Value::Null => ValueRef::Null,
+                            Value::Int(n) => ValueRef::Int(*n),
+                            Value::Str(s) => ValueRef::Str(pool.intern(s.clone())?),
+                        })
                     })
                     .collect()
             })
@@ -230,15 +227,22 @@ impl Table {
     }
 
     /// Serialize resolved rows in MSI columnar order (sorted by primary key / row order).
-    pub(crate) fn encode_rows(&self, mut rows: Vec<Vec<ValueRef>>, long_refs: bool) -> Vec<u8> {
+    pub(crate) fn encode_rows(
+        &self,
+        mut rows: Vec<Vec<ValueRef>>,
+        long_refs: bool,
+    ) -> Result<Vec<u8>, Error> {
         rows.sort();
         let mut out = Vec::new();
         for (col_idx, col) in self.columns.iter().enumerate() {
             for row in &rows {
-                col.coltype.write_value(&mut out, row[col_idx], long_refs);
+                row.get(col_idx)
+                    .filter(|_| row.len() == self.columns.len())
+                    .and_then(|value| col.coltype.write_value(&mut out, *value, long_refs))
+                    .context(Message::InvalidTableValue { table: self.name })?;
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -521,7 +525,9 @@ impl Database {
 
 #[cfg(test)]
 mod tests {
-    use super::Column;
+    use super::{Column, Table, Value};
+    use crate::error::Message;
+    use crate::msi::stringpool::StringPool;
 
     #[test]
     fn column_type_bits_match_windows_installer_schema() {
@@ -536,5 +542,33 @@ mod tests {
         assert_eq!(Column::opt_i16("Attributes").type_bits(), 0x1502);
         assert_eq!(Column::pk_i16("DiskId").type_bits(), 0x2502);
         assert_eq!(Column::i32("FileSize").type_bits(), 0x0104);
+    }
+
+    #[test]
+    fn rows_must_match_the_columns() {
+        let encode = |row| {
+            let columns = vec![Column::pk_i16("A"), Column::opt_str("B", 8)];
+            let mut table = Table::new("Test", columns);
+            table.add_row(row);
+            let rows = table.intern_rows(&mut StringPool::new()).unwrap();
+            table.encode_rows(rows, false)
+        };
+
+        let bytes = encode(vec![Value::from(1), Value::from("x")]).unwrap();
+        assert_eq!(bytes, [0x01, 0x80, 0x01, 0x00]);
+
+        for row in [
+            vec![Value::from("x"), Value::Null],
+            vec![Value::from(1), Value::from(1)],
+            vec![Value::from(0x8000), Value::Null],
+            vec![Value::from(1)],
+            vec![Value::from(1), Value::Null, Value::Null],
+        ] {
+            let error = encode(row).unwrap_err();
+            assert!(matches!(
+                error.message(),
+                Message::InvalidTableValue { table: "Test" }
+            ));
+        }
     }
 }

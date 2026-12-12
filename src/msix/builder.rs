@@ -195,8 +195,7 @@ impl Builder {
     where
         P: AsRef<RelativePath>,
     {
-        self.files.push(FileBuilder::new(path, true));
-        self.files.last_mut().unwrap()
+        self.files.push_mut(FileBuilder::new(path, true))
     }
 
     /// Add a regular payload file and return its associated builder.
@@ -204,8 +203,7 @@ impl Builder {
     where
         P: AsRef<RelativePath>,
     {
-        self.files.push(FileBuilder::new(path, false));
-        self.files.last_mut().unwrap()
+        self.files.push_mut(FileBuilder::new(path, false))
     }
 
     /// Build and write the MSIX package to the given writer.
@@ -296,7 +294,12 @@ impl Builder {
             (SQUARE_150_LOGO_PATH, 150),
         ] {
             if names.insert(path.to_ascii_lowercase()) {
-                let png = png::solid_rgba(size, size, [0x2B, 0x57, 0x9A, 0xFF]);
+                let png =
+                    png::solid_rgba(size, size, [0x2B, 0x57, 0x9A, 0xFF]).with_context(|| {
+                        Message::AddingEntry {
+                            path: path.to_owned(),
+                        }
+                    })?;
                 payload.insert(path.to_owned(), png);
             }
         }
@@ -330,7 +333,7 @@ impl Builder {
 
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
         let mut prev_end: u64 = 0;
-        let mut blockmap_entries: Vec<BlockMapEntry> = Vec::with_capacity(payload.len() + 1);
+        let mut blockmap_entries: Vec<BlockMapEntry> = Vec::new();
         let mut extensions: BTreeSet<String> = BTreeSet::new();
         // Parts which no extension default can cover.
         let mut extensionless: Vec<String> = Vec::new();
@@ -351,7 +354,10 @@ impl Builder {
             zip.start_file(part_name(path), stored_opts)
                 .with_context(adding)?;
             let data_start = zip.get_ref().with_context(adding)?.position();
-            let lfh_size = u32::try_from(data_start - lfh_start).context(Message::ZipTooLarge)?;
+            let lfh_size = data_start
+                .checked_sub(lfh_start)
+                .context(Message::ZipTooLarge)?;
+            let lfh_size = u32::try_from(lfh_size).context(Message::ZipTooLarge)?;
             zip.write_all(data).with_context(adding)?;
             prev_end = zip.get_ref().with_context(adding)?.position();
 
@@ -459,8 +465,8 @@ fn normalize_version(version: &str) -> Result<String, Error> {
         .into());
     }
     let mut nums = [0u16; 4];
-    for (i, part) in parts.iter().enumerate() {
-        nums[i] = part
+    for (num, part) in nums.iter_mut().zip(parts) {
+        *num = part
             .parse::<u16>()
             .with_context(|| Message::InvalidMetadata {
                 field: "version",
@@ -629,7 +635,7 @@ fn build_manifest_xml(
             let app_id = if idx == 0 {
                 "App".to_owned()
             } else {
-                format!("App{}", idx + 1)
+                format!("App{}", idx.saturating_add(1))
             };
             let exe_win = bin.replace('/', "\\");
             let alias = bin.rsplit('/').next().unwrap_or(bin.as_str());

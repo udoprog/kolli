@@ -58,15 +58,14 @@ pub(crate) fn reject_control_chars(field: &'static str, value: &str) -> Result<(
 }
 
 pub(crate) fn validate_name(value: &str) -> Result<(), Error> {
-    if value.is_empty() {
+    let Some(first) = value.bytes().next() else {
         return Err(Message::InvalidMetadata {
             field: "name",
             value: value.to_owned(),
             reason: "must not be empty",
         }
         .into());
-    }
-    let first = value.as_bytes()[0];
+    };
     if !first.is_ascii_alphanumeric() && !ALLOWED_FIRSTCHARS_NAME.contains(&first) {
         return Err(Message::InvalidMetadata {
             field: "name",

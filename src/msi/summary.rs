@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::Error;
-use crate::error::Context;
+use crate::error::{Context, Message};
 
 use super::cfb::{u16_at, u32_at};
 use super::invalid;
@@ -31,19 +31,8 @@ enum PropValue {
 }
 
 impl PropValue {
-    fn padded_size(&self) -> u32 {
-        match self {
-            Self::I2(_) | Self::I4(_) => 8,
-            Self::LpStr(s) => {
-                let bytes = encode_cp1252(s);
-                let len = (bytes.len() + 1) as u32;
-                let padded = (len + 3) & !3;
-                8 + padded
-            }
-        }
-    }
-
-    fn write(&self, out: &mut Vec<u8>) {
+    /// Append the value, padded to a multiple of 4 bytes.
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         match self {
             Self::I2(v) => {
                 out.extend_from_slice(&2u32.to_le_bytes()); // VT_I2
@@ -57,15 +46,20 @@ impl PropValue {
             Self::LpStr(s) => {
                 out.extend_from_slice(&30u32.to_le_bytes()); // VT_LPSTR
                 let bytes = encode_cp1252(s);
-                let len = (bytes.len() + 1) as u32;
-                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&size(bytes.len().saturating_add(1))?.to_le_bytes());
                 out.extend_from_slice(&bytes);
                 out.push(0);
-                let pad = ((len + 3) & !3) - len;
-                out.resize(out.len() + pad as usize, 0);
+                while !out.len().is_multiple_of(4) {
+                    out.push(0);
+                }
             }
         }
+        Ok(())
     }
+}
+
+fn size(len: usize) -> Result<u32, Error> {
+    u32::try_from(len).context(Message::MetadataTooLarge)
 }
 
 pub(crate) struct SummaryInfo {
@@ -112,7 +106,7 @@ impl SummaryInfo {
         Self { props }
     }
 
-    pub(crate) fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
 
         // Property set header (28 bytes) + 1 section descriptor (20 bytes) = 48 bytes.
@@ -126,26 +120,23 @@ impl SummaryInfo {
         out.extend_from_slice(&48u32.to_le_bytes()); // section offset
 
         // Section body: 8-byte header + (num_props * 8) directory + values.
-        let num_props = self.props.len() as u32;
-        let dir_size = 8 + num_props * 8;
-        let values_size: u32 = self.props.values().map(PropValue::padded_size).sum();
-        let section_size = dir_size + values_size;
+        let dir_size = self.props.len().saturating_mul(8).saturating_add(8);
+        let mut directory = Vec::new();
+        let mut values = Vec::new();
 
-        out.extend_from_slice(&section_size.to_le_bytes());
-        out.extend_from_slice(&num_props.to_le_bytes());
-
-        let mut offset = dir_size;
         for (&pid, val) in &self.props {
-            out.extend_from_slice(&pid.to_le_bytes());
-            out.extend_from_slice(&offset.to_le_bytes());
-            offset += val.padded_size();
+            let offset = size(dir_size.saturating_add(values.len()))?;
+            directory.extend_from_slice(&pid.to_le_bytes());
+            directory.extend_from_slice(&offset.to_le_bytes());
+            val.write(&mut values)?;
         }
 
-        for val in self.props.values() {
-            val.write(&mut out);
-        }
-
-        out
+        let section_size = size(dir_size.saturating_add(values.len()))?;
+        out.extend_from_slice(&section_size.to_le_bytes());
+        out.extend_from_slice(&size(self.props.len())?.to_le_bytes());
+        out.extend_from_slice(&directory);
+        out.extend_from_slice(&values);
+        Ok(out)
     }
 }
 

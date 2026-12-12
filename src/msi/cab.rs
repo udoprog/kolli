@@ -23,6 +23,7 @@ pub(crate) struct CabFile<'a> {
 
 /// Build an uncompressed MS-CAB archive containing `files` in order.
 pub(crate) fn build(files: &[CabFile<'_>]) -> Result<Vec<u8>, Error> {
+    let file_count = u16::try_from(files.len()).context(Message::TooManyFiles)?;
     let mut folder_data = Vec::new();
     let mut file_entries = Vec::new();
 
@@ -47,9 +48,8 @@ pub(crate) fn build(files: &[CabFile<'_>]) -> Result<Vec<u8>, Error> {
 
     for chunk in folder_data.chunks(CFDATA_BLOCK_SIZE) {
         let cb_data = chunk.len() as u16;
-        let mut header_tail = [0u8; 4];
-        header_tail[0..2].copy_from_slice(&cb_data.to_le_bytes());
-        header_tail[2..4].copy_from_slice(&cb_data.to_le_bytes());
+        let [low, high] = cb_data.to_le_bytes();
+        let header_tail = [low, high, low, high];
         let csum = cab_checksum(&header_tail, cab_checksum(chunk, 0));
 
         cfdata_bytes.extend_from_slice(&csum.to_le_bytes());
@@ -80,7 +80,7 @@ pub(crate) fn build(files: &[CabFile<'_>]) -> Result<Vec<u8>, Error> {
     out.push(3); // versionMinor
     out.push(1); // versionMajor
     out.extend_from_slice(&1u16.to_le_bytes()); // cFolders
-    out.extend_from_slice(&(files.len() as u16).to_le_bytes()); // cFiles
+    out.extend_from_slice(&file_count.to_le_bytes()); // cFiles
     out.extend_from_slice(&0u16.to_le_bytes()); // flags
     out.extend_from_slice(&0u16.to_le_bytes()); // setID
     out.extend_from_slice(&0u16.to_le_bytes()); // iCabinet
