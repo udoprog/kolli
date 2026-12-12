@@ -22,7 +22,7 @@ Add `kolli` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-kolli = "0.2.0"
+kolli = "0.2.1"
 ```
 
 <br>
