@@ -8,7 +8,8 @@
 //! a package for one system can be built or inspected on another.
 //!
 //! Every format has a `Builder` which writes packages and a `Reader` which
-//! reads their metadata and streams the files in them.
+//! reads their metadata and streams the files in them. A package of any format
+//! can be opened with [`Reader`], which detects what it is.
 //!
 //! <br>
 //!
@@ -59,16 +60,16 @@
 //! # Ok::<_, Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! Read a deb:
+//! Read a package of any format:
 //!
 //! ```no_run
-//! # #[cfg(feature = "deb")] {
+//! # #[cfg(any(feature = "deb", feature = "msi", feature = "msix", feature = "rpm"))] {
 //! use std::fs::File;
 //! use std::io;
 //!
-//! use kolli::deb::Reader;
+//! use kolli::Reader;
 //!
-//! let mut reader = Reader::new(File::open("hello.deb")?)?;
+//! let mut reader = Reader::new(File::open("hello.rpm")?)?;
 //! println!("{} for {}", reader.name(), reader.architecture());
 //!
 //! let mut files = reader.files()?;
@@ -91,6 +92,18 @@
 )]
 mod error;
 pub use self::error::Error;
+
+mod format;
+pub use self::format::Format;
+
+#[cfg(any(feature = "deb", feature = "msi", feature = "msix", feature = "rpm"))]
+mod reader;
+#[cfg(any(feature = "deb", feature = "msi", feature = "msix", feature = "rpm"))]
+#[cfg_attr(
+    docsrs,
+    doc(cfg(any(feature = "deb", feature = "msi", feature = "msix", feature = "rpm")))
+)]
+pub use self::reader::{File, FileKind, Files, Reader};
 
 #[cfg(any(feature = "deb", feature = "rpm"))]
 mod decompress;

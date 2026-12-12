@@ -151,6 +151,11 @@ pub(crate) enum Message {
         path: PathBuf,
     },
     WritingPackage,
+    UnknownFormat,
+    #[cfg(not(all(feature = "deb", feature = "msi", feature = "msix", feature = "rpm")))]
+    DisabledFormat {
+        feature: &'static str,
+    },
     #[cfg(any(feature = "deb", feature = "rpm"))]
     ReadingFileMetadata {
         path: PathBuf,
@@ -323,6 +328,14 @@ impl fmt::Display for Message {
         match self {
             Self::ReadingFile { path } => write!(f, "reading file `{}`", path.display()),
             Self::WritingPackage => write!(f, "writing package"),
+            Self::UnknownFormat => write!(f, "not a package of a known format"),
+            #[cfg(not(all(feature = "deb", feature = "msi", feature = "msix", feature = "rpm")))]
+            Self::DisabledFormat { feature } => {
+                write!(
+                    f,
+                    "package needs the feature `{feature}`, which is not enabled"
+                )
+            }
             #[cfg(any(feature = "deb", feature = "rpm"))]
             Self::ReadingFileMetadata { path } => {
                 write!(f, "reading metadata of file `{}`", path.display())

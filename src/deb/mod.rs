@@ -10,3 +10,6 @@ pub use self::architecture::Architecture;
 pub use self::builder::{Builder, DependsBuilder, FileBuilder};
 pub use self::control::{Dependency, Depends, Relation};
 pub use self::reader::{File, FileKind, Files, Reader};
+
+#[cfg(test)]
+pub(crate) use self::reader::tests::package as test_package;

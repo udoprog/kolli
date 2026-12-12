@@ -11,7 +11,8 @@ Packages are handled without calling out to the native packaging tools, so
 a package for one system can be built or inspected on another.
 
 Every format has a `Builder` which writes packages and a `Reader` which
-reads their metadata and streams the files in them.
+reads their metadata and streams the files in them. A package of any format
+can be opened with [`Reader`], which detects what it is.
 
 <br>
 
@@ -59,15 +60,15 @@ let mut out = Vec::new();
 builder.write_to(&mut out)?;
 ```
 
-Read a deb:
+Read a package of any format:
 
 ```rust
 use std::fs::File;
 use std::io;
 
-use kolli::deb::Reader;
+use kolli::Reader;
 
-let mut reader = Reader::new(File::open("hello.deb")?)?;
+let mut reader = Reader::new(File::open("hello.rpm")?)?;
 println!("{} for {}", reader.name(), reader.architecture());
 
 let mut files = reader.files()?;
@@ -78,6 +79,7 @@ while let Some(mut file) = files.next_file()? {
 }
 ```
 
+[`Reader`]: https://docs.rs/kolli/latest/kolli/struct.Reader.html
 [`deb`]: https://docs.rs/kolli/latest/kolli/deb/index.html
 [`msi`]: https://docs.rs/kolli/latest/kolli/msi/index.html
 [`msix`]: https://docs.rs/kolli/latest/kolli/msix/index.html

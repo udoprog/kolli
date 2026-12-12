@@ -177,6 +177,17 @@ where
 {
     /// The next file, or `None` once all of them have been returned.
     pub fn next_file(&mut self) -> Result<Option<File<'_, R>>, Error> {
+        self.next_where(|_| true)
+    }
+
+    pub(crate) fn next_payload(&mut self) -> Result<Option<File<'_, R>>, Error> {
+        self.next_where(|kind| kind == FileKind::Payload)
+    }
+
+    fn next_where(
+        &mut self,
+        filter: impl Fn(FileKind) -> bool,
+    ) -> Result<Option<File<'_, R>>, Error> {
         loop {
             let index = self.index;
 
@@ -196,6 +207,11 @@ where
             }
 
             let path = part_path(&entry.name().context(Message::ReadingPackage)?);
+            let kind = FileKind::of(&path);
+
+            if !filter(kind) {
+                continue;
+            }
 
             let inner = self
                 .archive
@@ -205,7 +221,7 @@ where
                 })?;
 
             return Ok(Some(File {
-                kind: FileKind::of(&path),
+                kind,
                 path,
                 remaining: inner.size(),
                 inner,

@@ -492,7 +492,7 @@ fn invalid(reason: &'static str) -> Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::error::Error as _;
     use std::io::{Cursor, ErrorKind, Read, Write};
     use std::path::Path;
@@ -597,7 +597,7 @@ mod tests {
         builder.into_inner().unwrap()
     }
 
-    fn package(data: &[u8], extension: &str) -> Vec<u8> {
+    pub(crate) fn package(data: &[u8], extension: &str) -> Vec<u8> {
         archive(&[
             ("debian-binary", b"2.0\n"),
             (

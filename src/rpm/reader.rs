@@ -309,13 +309,31 @@ where
     ///
     /// Gives `None` after the last file, and after an error.
     pub fn next_file(&mut self) -> Result<Option<File<'_, R>>, Error> {
+        self.next_where(|_| true)
+    }
+
+    /// Like [`Files::next_file`], but without files which are only listed.
+    pub(crate) fn next_installed(&mut self) -> Result<Option<File<'_, R>>, Error> {
+        self.next_where(|flags| !flags.contains(FileFlags::GHOST))
+    }
+
+    fn next_where(
+        &mut self,
+        filter: impl Fn(FileFlags) -> bool,
+    ) -> Result<Option<File<'_, R>>, Error> {
         let Data { files, payload } = &mut *self.data;
 
-        let Some(entry) = payload.next_entry(self.tags, files)? else {
-            return Ok(None);
-        };
+        let (entry, info) = loop {
+            let Some(entry) = payload.next_entry(self.tags, files)? else {
+                return Ok(None);
+            };
 
-        let info = info(files, entry.index)?;
+            let info = info(files, entry.index)?;
+
+            if filter(info.flags) {
+                break (entry, info);
+            }
+        };
 
         let (entry_type, link) = match (entry.link, info.file_type) {
             (Some(link), _) => (EntryType::HardLink, files.path(self.tags, link)),
@@ -477,7 +495,7 @@ pub enum FileKind<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::error::Error as _;
     use std::io::{ErrorKind, Read, Write};
     use std::process::Command;
@@ -643,7 +661,7 @@ mod tests {
         out
     }
 
-    fn sample(compressor: &str, stripped: bool) -> Vec<u8> {
+    pub(crate) fn sample(compressor: &str, stripped: bool) -> Vec<u8> {
         let mut tags = file_tags();
 
         if !compressor.is_empty() {
