@@ -2,9 +2,10 @@ use std::io::{self, Read};
 
 use super::Depends;
 use super::control::Control;
-use super::entries::{Entries, Entry, FileKind};
+use super::entries::{Entries, Entry, EntryKind};
 use crate::decompress::{Compression, Decoder, skip, truncated};
 use crate::error::{Context, Error, Message};
+use crate::path::relative;
 
 /// Limit of the control file.
 const MAX_CONTROL_SIZE: u64 = 4 * 1024 * 1024;
@@ -197,19 +198,19 @@ where
     }
 
     /// The kind of the file.
-    pub fn kind(&self) -> Kind<'_> {
+    pub fn kind(&self) -> FileKind<'_> {
         match self.entry.kind {
-            FileKind::File => Kind::File,
-            FileKind::Directory => Kind::Directory,
-            FileKind::Symlink => Kind::Symlink {
+            EntryKind::File => FileKind::File,
+            EntryKind::Directory => FileKind::Directory,
+            EntryKind::Symlink => FileKind::Symlink {
                 target: &self.entry.link,
             },
-            FileKind::HardLink => Kind::HardLink {
+            EntryKind::HardLink => FileKind::HardLink {
                 target: relative(&self.entry.link),
             },
-            FileKind::CharDevice => Kind::CharDevice,
-            FileKind::BlockDevice => Kind::BlockDevice,
-            FileKind::Fifo => Kind::Fifo,
+            EntryKind::CharDevice => FileKind::CharDevice,
+            EntryKind::BlockDevice => FileKind::BlockDevice,
+            EntryKind::Fifo => FileKind::Fifo,
         }
     }
 
@@ -261,7 +262,7 @@ where
 /// The kind of a [`File`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Kind<'a> {
+pub enum FileKind<'a> {
     /// A regular file.
     File,
     /// A directory.
@@ -472,7 +473,7 @@ fn read_control(input: impl Read) -> Result<Control, Error> {
     let mut control = None;
 
     while let Some(entry) = entries.next_entry()? {
-        if relative(&entry.path) != "control" || entry.kind != FileKind::File {
+        if relative(&entry.path) != "control" || entry.kind != EntryKind::File {
             continue;
         }
 
@@ -484,17 +485,6 @@ fn read_control(input: impl Read) -> Result<Control, Error> {
     }
 
     Control::new(control.context(Message::MissingMember { name: "control" })?)
-}
-
-/// Strip anything leading which makes a path absolute or relative to `.`.
-fn relative(path: &str) -> &str {
-    let mut path = path;
-
-    while let Some(rest) = path.strip_prefix("./").or_else(|| path.strip_prefix('/')) {
-        path = rest;
-    }
-
-    if path == "." { "" } else { path }
 }
 
 fn invalid(reason: &'static str) -> Error {
@@ -509,7 +499,7 @@ mod tests {
     use std::process::Command;
     use std::time::{Duration, SystemTime};
 
-    use super::{Kind, Reader};
+    use super::{FileKind, Reader};
     use crate::deb::{Architecture, Builder, Relation};
     use crate::error::{Context, Error, Message};
 
@@ -1019,28 +1009,11 @@ mod tests {
     }
 
     #[test]
-    fn leading_path_components_are_stripped() {
-        for (path, expected) in [
-            ("./", ""),
-            (".", ""),
-            ("/", ""),
-            ("./a", "a"),
-            (".//a/", "a/"),
-            ("//a", "a"),
-            (".a", ".a"),
-            ("../a", "../a"),
-            ("./../a", "../a"),
-        ] {
-            assert_eq!(super::relative(path), expected, "{path}");
-        }
-    }
-
-    #[test]
     fn reader_and_kind_are_usable_across_threads() {
         fn check<T: Send>(_: T) {}
         let input = package(&data_tar(), ".zst");
         check(Reader::new(Cursor::new(input)).unwrap());
-        check(Kind::File);
+        check(FileKind::File);
     }
 
     #[test]

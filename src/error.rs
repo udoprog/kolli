@@ -25,7 +25,7 @@ impl Error {
 
     /// Wrap this in an [`io::Error`], for use in implementations of
     /// [`io::Read`].
-    #[cfg(feature = "deb")]
+    #[cfg(any(feature = "deb", feature = "rpm"))]
     pub(crate) fn into_io(self, kind: io::ErrorKind) -> io::Error {
         io::Error::new(kind, self)
     }
@@ -53,7 +53,7 @@ impl core::error::Error for Error {
             Source::ParseInt(error) => Some(error),
             #[cfg(any(feature = "deb", feature = "rpm"))]
             Source::SystemTime(error) => Some(error),
-            #[cfg(feature = "deb")]
+            #[cfg(any(feature = "deb", feature = "rpm"))]
             Source::Utf8(error) => Some(error),
             #[cfg(feature = "msix")]
             Source::Xml(error) => Some(error),
@@ -82,7 +82,7 @@ enum Source {
     ParseInt(std::num::ParseIntError),
     #[cfg(any(feature = "deb", feature = "rpm"))]
     SystemTime(std::time::SystemTimeError),
-    #[cfg(feature = "deb")]
+    #[cfg(any(feature = "deb", feature = "rpm"))]
     Utf8(std::str::Utf8Error),
     #[cfg(feature = "msix")]
     Xml(quick_xml::Error),
@@ -123,7 +123,7 @@ impl From<std::time::SystemTimeError> for Source {
     }
 }
 
-#[cfg(feature = "deb")]
+#[cfg(any(feature = "deb", feature = "rpm"))]
 impl From<std::str::Utf8Error> for Source {
     fn from(error: std::str::Utf8Error) -> Self {
         Self::Utf8(error)
@@ -176,19 +176,18 @@ pub(crate) enum Message {
     BuildingDataArchive,
     #[cfg(feature = "deb")]
     TimestampBeforeEpoch,
-    #[cfg(any(feature = "deb", feature = "msi", feature = "msix"))]
     ReadingPackage,
     #[cfg(feature = "deb")]
     ReadingControl,
-    #[cfg(feature = "deb")]
+    #[cfg(any(feature = "deb", feature = "rpm"))]
     ReadingEntry,
-    #[cfg(feature = "deb")]
+    #[cfg(any(feature = "deb", feature = "rpm"))]
     Decompressing,
-    #[cfg(feature = "deb")]
+    #[cfg(any(feature = "deb", feature = "rpm"))]
     Truncated,
-    #[cfg(feature = "deb")]
+    #[cfg(any(feature = "deb", feature = "rpm"))]
     ChecksumMismatch,
-    #[cfg(any(feature = "deb", feature = "msi"))]
+    #[cfg(any(feature = "deb", feature = "msi", feature = "rpm"))]
     InvalidPackage {
         reason: &'static str,
     },
@@ -196,15 +195,15 @@ pub(crate) enum Message {
     InvalidControl {
         reason: &'static str,
     },
-    #[cfg(feature = "deb")]
+    #[cfg(any(feature = "deb", feature = "rpm"))]
     InvalidDependency {
         value: String,
     },
-    #[cfg(feature = "deb")]
+    #[cfg(any(feature = "deb", feature = "rpm"))]
     InvalidEncoding {
         what: &'static str,
     },
-    #[cfg(feature = "deb")]
+    #[cfg(any(feature = "deb", feature = "rpm"))]
     TooLarge {
         what: &'static str,
         limit: u64,
@@ -213,7 +212,7 @@ pub(crate) enum Message {
     MissingMember {
         name: &'static str,
     },
-    #[cfg(feature = "deb")]
+    #[cfg(any(feature = "deb", feature = "rpm"))]
     MissingField {
         name: &'static str,
     },
@@ -225,7 +224,7 @@ pub(crate) enum Message {
     UnsupportedCompression {
         member: String,
     },
-    #[cfg(feature = "deb")]
+    #[cfg(any(feature = "deb", feature = "rpm"))]
     UnsupportedEntry {
         reason: &'static str,
     },
@@ -287,6 +286,10 @@ pub(crate) enum Message {
     },
     #[cfg(feature = "rpm")]
     TimestampOutOfRange,
+    #[cfg(feature = "rpm")]
+    UnsupportedPayload {
+        format: String,
+    },
 }
 
 impl fmt::Display for Message {
@@ -318,34 +321,33 @@ impl fmt::Display for Message {
             Self::TimestampBeforeEpoch => {
                 write!(f, "modification time is before the UNIX epoch")
             }
-            #[cfg(any(feature = "deb", feature = "msi", feature = "msix"))]
             Self::ReadingPackage => write!(f, "reading package"),
             #[cfg(feature = "deb")]
             Self::ReadingControl => write!(f, "reading control archive"),
-            #[cfg(feature = "deb")]
+            #[cfg(any(feature = "deb", feature = "rpm"))]
             Self::ReadingEntry => write!(f, "reading archive entry"),
-            #[cfg(feature = "deb")]
+            #[cfg(any(feature = "deb", feature = "rpm"))]
             Self::Decompressing => write!(f, "decompressing package"),
-            #[cfg(feature = "deb")]
+            #[cfg(any(feature = "deb", feature = "rpm"))]
             Self::Truncated => write!(f, "package is truncated"),
-            #[cfg(feature = "deb")]
+            #[cfg(any(feature = "deb", feature = "rpm"))]
             Self::ChecksumMismatch => write!(f, "checksum mismatch"),
-            #[cfg(any(feature = "deb", feature = "msi"))]
+            #[cfg(any(feature = "deb", feature = "msi", feature = "rpm"))]
             Self::InvalidPackage { reason } => write!(f, "invalid package: {reason}"),
             #[cfg(feature = "deb")]
             Self::InvalidControl { reason } => write!(f, "invalid control file: {reason}"),
-            #[cfg(feature = "deb")]
+            #[cfg(any(feature = "deb", feature = "rpm"))]
             Self::InvalidDependency { value } => write!(f, "invalid dependency `{value}`"),
-            #[cfg(feature = "deb")]
+            #[cfg(any(feature = "deb", feature = "rpm"))]
             Self::InvalidEncoding { what } => write!(f, "{what} is not valid UTF-8"),
-            #[cfg(feature = "deb")]
+            #[cfg(any(feature = "deb", feature = "rpm"))]
             Self::TooLarge { what, limit } => {
                 write!(f, "{what} is larger than the limit of {limit} bytes")
             }
             #[cfg(feature = "deb")]
             Self::MissingMember { name } => write!(f, "missing package member `{name}`"),
-            #[cfg(feature = "deb")]
-            Self::MissingField { name } => write!(f, "missing control field `{name}`"),
+            #[cfg(any(feature = "deb", feature = "rpm"))]
+            Self::MissingField { name } => write!(f, "missing field `{name}`"),
             #[cfg(feature = "deb")]
             Self::UnsupportedVersion { version } => {
                 write!(f, "unsupported package format version `{version}`")
@@ -354,7 +356,7 @@ impl fmt::Display for Message {
             Self::UnsupportedCompression { member } => {
                 write!(f, "unsupported compression of package member `{member}`")
             }
-            #[cfg(feature = "deb")]
+            #[cfg(any(feature = "deb", feature = "rpm"))]
             Self::UnsupportedEntry { reason } => write!(f, "unsupported archive entry: {reason}"),
             #[cfg(feature = "msi")]
             Self::CabinetTooLarge => write!(f, "CAB archive size exceeds 4 GiB limit"),
@@ -412,6 +414,8 @@ impl fmt::Display for Message {
                 f,
                 "timestamp out of range for RPM 32-bit unsigned timestamp"
             ),
+            #[cfg(feature = "rpm")]
+            Self::UnsupportedPayload { format } => write!(f, "unsupported payload `{format}`"),
         }
     }
 }

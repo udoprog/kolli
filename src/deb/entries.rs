@@ -19,7 +19,7 @@ const INVALID_EXTENSION: Message = Message::InvalidPackage {
 const MAX_EXTENSION_SIZE: u64 = 1024 * 1024;
 
 pub(super) struct Entry {
-    pub(super) kind: FileKind,
+    pub(super) kind: EntryKind,
     pub(super) path: String,
     pub(super) link: String,
     pub(super) mode: u32,
@@ -32,7 +32,7 @@ pub(super) struct Entry {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum FileKind {
+pub(super) enum EntryKind {
     File,
     Directory,
     Symlink,
@@ -42,7 +42,7 @@ pub(super) enum FileKind {
     Fifo,
 }
 
-impl FileKind {
+impl EntryKind {
     fn new(entry_type: EntryType) -> Result<Self, Error> {
         Ok(match entry_type {
             EntryType::Regular | EntryType::Continuous => Self::File,
@@ -211,7 +211,7 @@ where
         link: Option<Vec<u8>>,
         pax: Option<Vec<u8>>,
     ) -> Result<Entry, Error> {
-        let kind = FileKind::new(header.entry_type())?;
+        let kind = EntryKind::new(header.entry_type())?;
         let mut mtime = header.mtime().context(INVALID_HEADER)?;
         let mut uid = header.uid().context(INVALID_HEADER)?;
         let mut gid = header.gid().context(INVALID_HEADER)?;
@@ -274,8 +274,8 @@ where
         };
 
         // Old archives mark directories only by the trailing slash.
-        if entry.kind == FileKind::File && entry.path.ends_with('/') {
-            entry.kind = FileKind::Directory;
+        if entry.kind == EntryKind::File && entry.path.ends_with('/') {
+            entry.kind = EntryKind::Directory;
         }
 
         Ok(entry)

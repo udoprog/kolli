@@ -92,8 +92,10 @@
 mod error;
 pub use self::error::Error;
 
-#[cfg(feature = "deb")]
+#[cfg(any(feature = "deb", feature = "rpm"))]
 mod decompress;
+#[cfg(any(feature = "deb", feature = "rpm"))]
+mod path;
 
 #[cfg(feature = "deb")]
 #[cfg_attr(docsrs, doc(cfg(feature = "deb")))]

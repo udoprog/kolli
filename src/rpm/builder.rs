@@ -135,7 +135,7 @@ impl DependsBuilder {
     fn new(name: String) -> Self {
         Self {
             name,
-            flags: DependencyFlags::ANY,
+            flags: DependencyFlags::empty(),
             version: String::new(),
         }
     }
@@ -1016,10 +1016,7 @@ mod tests {
             .zip(req_flags)
             .map(|((n, v), f)| (n, (v, f)))
             .collect();
-        assert_eq!(
-            reqs["libc.so.6()(64bit)"],
-            ("", DependencyFlags::ANY.bits())
-        );
+        assert_eq!(reqs["libc.so.6()(64bit)"], ("", 0));
         assert_eq!(reqs["exact-pkg"], ("1.0", DependencyFlags::EQUAL.bits()));
         assert_eq!(reqs["gt-pkg"], ("2.0", DependencyFlags::GREATER.bits()));
         assert_eq!(reqs["ge-pkg"], ("2.1", DependencyFlags::GE.bits()));

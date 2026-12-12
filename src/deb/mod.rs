@@ -9,4 +9,4 @@ mod reader;
 pub use self::architecture::Architecture;
 pub use self::builder::{Builder, DependsBuilder, FileBuilder};
 pub use self::control::{Dependency, Depends, Relation};
-pub use self::reader::{File, Files, Kind, Reader};
+pub use self::reader::{File, FileKind, Files, Reader};

@@ -7,9 +7,9 @@ use crate::error::{Context, Message};
 
 const HEADER_LEN: usize = 110;
 const STRIPPED_HEADER_LEN: usize = 14;
-const MAGIC_NEWC: &[u8] = b"070701";
-const MAGIC_STRIPPED: &[u8] = b"07070X";
-const TRAILER_NAME: &str = "TRAILER!!!";
+pub(crate) const MAGIC_NEWC: &[u8] = b"070701";
+pub(crate) const MAGIC_STRIPPED: &[u8] = b"07070X";
+pub(crate) const TRAILER_NAME: &str = "TRAILER!!!";
 
 fn pad_to_4(len: u64) -> usize {
     let rem = (len % 4) as usize;
