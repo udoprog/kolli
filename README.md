@@ -8,10 +8,10 @@
 Read and write software packages.
 
 Packages are handled without calling out to the native packaging tools, so
-a package for one system can be built on another.
+a package for one system can be built or inspected on another.
 
-Reading packages is planned but not implemented yet. For now every format
-has a `Builder` which writes packages.
+Every format has a `Builder` which writes packages and a `Reader` which
+reads their metadata and streams the files in them.
 
 <br>
 
@@ -59,23 +59,23 @@ let mut out = Vec::new();
 builder.write_to(&mut out)?;
 ```
 
-Build a deb:
+Read a deb:
 
 ```rust
-use kolli::deb::{Architecture, Builder};
+use std::fs::File;
+use std::io;
 
-let mut builder = Builder::new("hello", Architecture::Amd64);
-builder.version("1.2.3-1").description("Says hello");
+use kolli::deb::Reader;
 
-builder
-    .insert_file("usr/bin/hello")
-    .contents(b"#!/bin/sh\necho hello\n".to_vec())
-    .mode(0o100755);
+let mut reader = Reader::new(File::open("hello.deb")?)?;
+println!("{} for {}", reader.name(), reader.architecture());
 
-builder.insert_depends("bash").version(">= 5.0");
+let mut files = reader.files()?;
 
-let mut out = Vec::new();
-builder.write_to(&mut out)?;
+while let Some(mut file) = files.next_file()? {
+    println!("{}: {} bytes", file.path(), file.size());
+    io::copy(&mut file, &mut io::sink())?;
+}
 ```
 
 [`deb`]: https://docs.rs/kolli/latest/kolli/deb/index.html

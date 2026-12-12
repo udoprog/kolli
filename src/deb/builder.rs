@@ -16,6 +16,26 @@ const DEFAULT_FILE_MODE: u32 = 0o100644;
 const DEFAULT_DIR_MODE: u32 = 0o755;
 
 /// Builder of a debian archive.
+///
+/// # Examples
+///
+/// ```
+/// use kolli::deb::{Architecture, Builder};
+///
+/// let mut builder = Builder::new("hello", Architecture::Amd64);
+/// builder.version("1.2.3-1").description("Says hello");
+///
+/// builder
+///     .insert_file("usr/bin/hello")
+///     .contents(b"#!/bin/sh\necho hello\n".to_vec())
+///     .mode(0o100755);
+///
+/// builder.insert_depends("bash").version(">= 5.0");
+///
+/// let mut out = Vec::new();
+/// builder.write_to(&mut out)?;
+/// # Ok::<_, kolli::Error>(())
+/// ```
 pub struct Builder {
     control: ControlBuilder,
     data: DataBuilder,
