@@ -163,24 +163,15 @@ impl ControlBuilder {
             .fold(0usize, |n, f| n.saturating_add(f.contents.len()));
         writeln!(o, "Installed-Size: {installed_size}")?;
 
-        match &self.depends[..] {
-            [] => {}
-            [depend] => writeln!(o, "Depends: {depend}")?,
-            depends => {
-                writeln!(o, "Depends:")?;
+        if let [first, rest @ ..] = &self.depends[..] {
+            // dpkg rejects the field if its first line is empty.
+            write!(o, "Depends: {first}")?;
 
-                let mut it = depends.iter().peekable();
-
-                while let Some(depend) = it.next() {
-                    write!(o, " {depend}")?;
-
-                    if it.peek().is_some() {
-                        writeln!(o, ",")?;
-                    } else {
-                        writeln!(o)?;
-                    }
-                }
+            for depend in rest {
+                write!(o, ",\n {depend}")?;
             }
+
+            writeln!(o)?;
         }
 
         Ok(o)
@@ -501,7 +492,7 @@ mod tests {
         assert!(control.contains("Version: 1.2.3-1\n"));
         assert!(control.contains("Description: A test package\n"));
         assert!(control.contains("Installed-Size: 31\n"));
-        assert!(control.contains("Depends:\n libc6 (>= 2.34),\n ca-certificates\n"));
+        assert!(control.contains("Depends: libc6 (>= 2.34),\n ca-certificates\n"));
 
         let md5sums = String::from_utf8(control_entries["md5sums"].2.clone()).unwrap();
         assert!(md5sums.contains("usr/bin/hello\n"));
@@ -544,6 +535,22 @@ mod tests {
             assert!(
                 info_out.contains("Architecture: amd64"),
                 "info_out={info_out}"
+            );
+
+            let depends = std::process::Command::new("dpkg-deb")
+                .arg("-f")
+                .arg(&deb_path)
+                .arg("Depends")
+                .output()
+                .unwrap();
+            assert!(
+                depends.status.success(),
+                "dpkg-deb -f failed: {}",
+                String::from_utf8_lossy(&depends.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&depends.stdout),
+                "libc6 (>= 2.34), ca-certificates\n"
             );
 
             let contents = std::process::Command::new("dpkg-deb")
