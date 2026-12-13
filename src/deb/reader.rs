@@ -511,8 +511,6 @@ fn invalid(reason: &'static str) -> Error {
 pub(super) mod tests {
     use std::error::Error as _;
     use std::io::{Cursor, ErrorKind, Read, Write};
-    use std::path::Path;
-    use std::process::Command;
     use std::time::{Duration, SystemTime};
 
     use super::{FileKind, Reader};
@@ -735,6 +733,8 @@ pub(super) mod tests {
     #[test]
     fn reads_what_dpkg_deb_writes() {
         use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::path::Path;
+        use std::process::Command;
 
         if !Command::new("dpkg-deb")
             .arg("--version")

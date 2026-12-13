@@ -513,7 +513,6 @@ pub enum FileKind<'a> {
 pub(super) mod tests {
     use std::error::Error as _;
     use std::io::{ErrorKind, Read, Write};
-    use std::process::Command;
     use std::time::{Duration, SystemTime};
 
     use super::super::cpio::{EntryBuilder, write_stripped_cpio, write_trailer};
@@ -802,6 +801,8 @@ pub(super) mod tests {
     #[cfg(unix)]
     #[test]
     fn reads_what_rpmbuild_writes() {
+        use std::process::Command;
+
         const SPEC: &str = r#"
 Name: hello
 Epoch: 2
