@@ -212,9 +212,10 @@ where
         pax: Option<Vec<u8>>,
     ) -> Result<Entry, Error> {
         let kind = EntryKind::new(header.entry_type())?;
-        let mut mtime = header.mtime().context(INVALID_HEADER)?;
-        let mut uid = header.uid().context(INVALID_HEADER)?;
-        let mut gid = header.gid().context(INVALID_HEADER)?;
+        let fields = header.as_old();
+        let mut mtime = blank_or(&fields.mtime, header.mtime())?;
+        let mut uid = blank_or(&fields.uid, header.uid())?;
+        let mut gid = blank_or(&fields.gid, header.gid())?;
 
         // These are only decoded once it's known which are used. One too long
         // for the header is cut short there, possibly inside of a character.
@@ -264,7 +265,7 @@ where
             kind,
             path: utf8("path", path_bytes)?,
             link: utf8("link target", link_bytes)?,
-            mode: header.mode().context(INVALID_HEADER)?,
+            mode: blank_or(&fields.mode, header.mode())?,
             mtime,
             size: self.remaining,
             uid,
@@ -317,6 +318,15 @@ fn number(value: &[u8]) -> Result<u64, Error> {
         .context(INVALID_EXTENSION)?
         .parse()
         .context(INVALID_EXTENSION)
+}
+
+/// Some writers leave numeric fields blank, which other readers take as zero.
+fn blank_or<T: Default>(field: &[u8], value: io::Result<T>) -> Result<T, Error> {
+    if field.iter().all(|b| matches!(b, b' ' | 0)) {
+        return Ok(T::default());
+    }
+
+    value.context(INVALID_HEADER)
 }
 
 fn until_nul(bytes: &[u8]) -> &[u8] {

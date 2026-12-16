@@ -1007,6 +1007,36 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn blank_numeric_fields_are_zero() {
+        // Old-style headers with the owner left out, as some packages have.
+        fn blank(path: &str, contents: &[u8]) -> Vec<u8> {
+            let mut header = tar::Header::new_old();
+            header.set_path(path).unwrap();
+            header.set_size(contents.len() as u64);
+            header.set_mode(0o644);
+            header.set_mtime(1);
+            header.as_old_mut().gid = *b"        ";
+            header.set_cksum();
+            let mut data = header.as_bytes().to_vec();
+            data.extend(contents);
+            data.resize(data.len().next_multiple_of(512) + 1024, 0);
+            data
+        }
+
+        let input = archive(&[
+            ("debian-binary", b"2.0\n"),
+            ("control.tar", &blank("./control", CONTROL.as_bytes())),
+            ("data.tar", &blank("./usr/x", b"abc")),
+        ]);
+        let reader = Reader::new(&input[..]).unwrap();
+        assert_eq!(reader.name(), "hello");
+        let files = read_all(reader).unwrap();
+        assert_eq!(files[0].path, "usr/x");
+        assert_eq!(files[0].owner, (0, 0, None, None));
+        assert_eq!(files[0].contents, b"abc");
+    }
+
+    #[test]
     fn pax_size_overrides_the_header() {
         let mut builder = tar::Builder::new(Vec::new());
         builder
